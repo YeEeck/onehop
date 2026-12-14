@@ -76,6 +76,22 @@ var (
 )
 
 const (
+	// measuringMark is what a column shows while its measurement is in flight.
+	measuringMark = "…"
+	// unmeasuredMark is what a column shows when it has no number at all. 未测,
+	// 不适用 and 需要内核 share it in the list: none of them is a failure, and a
+	// cell has no room to tell them apart — the status line spells them out.
+	unmeasuredMark = "—"
+	// reservedRows is how many rows the header (3), the footer (2), the search
+	// line (1) and the column header (1) take from the list.
+	reservedRows = 7
+	// statusIndent is the two cells in front of the status line.
+	statusIndent = "  "
+	// readingsSeparator sits between the two readings in the status line.
+	readingsSeparator = " · "
+)
+
+const (
 	// handshakeWidth is the fixed width of the 握手 column. Six cells hold the
 	// longest reading a probe can produce: "3000ms".
 	handshakeWidth = 6
@@ -136,21 +152,21 @@ func Run(opts Options) (Outcome, error) {
 // newModel builds the initial state with no filter applied.
 func newModel(opts Options) *model {
 	m := &model{
-		session:      opts.Session,
-		nodes:        opts.Session.Nodes(),
-		config:       opts.ConfigPath,
-		listen:       opts.Listen,
-		port:         opts.Port,
-		coreName:     opts.CoreName,
-		allowLAN:     opts.AllowLAN,
-		keep:         opts.KeepOnExit,
-		warnings:     opts.Warnings,
-		width:        80,
-		height:       24,
-		state:        opts.Session.State(),
-		measurements: make(map[string]core.Measurement),
-		measuring:    make(map[string]bool),
-		staleRelay:   make(map[string]bool),
+		session:          opts.Session,
+		nodes:            opts.Session.Nodes(),
+		config:           opts.ConfigPath,
+		listen:           opts.Listen,
+		port:             opts.Port,
+		coreName:         opts.CoreName,
+		allowLAN:         opts.AllowLAN,
+		keep:             opts.KeepOnExit,
+		warnings:         opts.Warnings,
+		width:            80,
+		height:           24,
+		state:            opts.Session.State(),
+		measurements:     make(map[string]core.Measurement),
+		measuring:        make(map[string]bool),
+		invalidatedRelay: make(map[string]bool),
 	}
 	m.applyFilter()
 	if len(opts.Warnings) > 0 {
@@ -182,14 +198,14 @@ type model struct {
 	// subscription index rather than the row the node happens to sit on.
 	measurements map[string]core.Measurement
 	measuring    map[string]bool
-	// staleRelay marks the nodes whose 经节点 number was produced by a core that
-	// has since stopped. The number stays on screen, dimmed: it is a fact about
-	// the core that measured it, not about the core that runs now.
-	staleRelay map[string]bool
-	// run is the measurement batch in flight, or nil. gen numbers the batches so
-	// a cancelled one cannot write over the batch that replaced it.
-	run *measureRun
-	gen int
+	// invalidatedRelay marks the nodes whose 经节点 number was produced by a core
+	// that has since stopped. The number stays on screen, dimmed: it is a fact
+	// about the core that measured it, not about the core that runs now.
+	invalidatedRelay map[string]bool
+	// batch is the measurement batch in flight, or nil. batchID numbers the
+	// batches so a cancelled one cannot write over the batch that replaced it.
+	batch   *batch
+	batchID int
 
 	// order is how the rows are arranged. It is not re-applied when a result
 	// arrives: the rows are rebuilt when the user presses o and when a batch
@@ -230,26 +246,69 @@ type restartedMsg struct {
 	err  error
 }
 
-// measuredMsg carries one node's fresh measurement back to the UI. gen ties it
-// to the batch that produced it: a cancelled batch's last results must not write
-// over the batch that replaced it.
+// measuredMsg carries one node's fresh measurement back to the UI. batchID ties
+// it to the batch that produced it: a cancelled batch's last results must not
+// write over the batch that replaced it.
 type measuredMsg struct {
-	gen    int
-	result core.Measurement
+	batchID int
+	result  core.Measurement
 }
 
 // measureDoneMsg means a batch's channel is closed, so every node it was going
 // to measure has had its answer (or the batch was cancelled and stopped).
-type measureDoneMsg struct{ gen int }
+type measureDoneMsg struct{ batchID int }
 
-// measureRun is one measurement batch: the results still to come, the cancel
-// that stops it, and the bookkeeping the status line shows.
-type measureRun struct {
-	gen     int
-	total   int
+// batchPhase is the point in a batch's life the status line is wording.
+type batchPhase int
+
+const (
+	batchStarted batchPhase = iota
+	batchRunning
+	batchFinished
+	batchCancelled
+)
+
+// batch is one measurement batch: the results still to come, the cancel that
+// stops it, and the bookkeeping the status line shows.
+type batch struct {
+	batchID int
+	// node is the single node this batch measures, or "" for a sweep. It is what
+	// the message below branches on, and the batch of one is the only thing the
+	// status line treats differently from a sweep.
+	node    string
 	done    int
+	total   int
 	results <-chan core.Measurement
 	cancel  context.CancelFunc
+}
+
+// message is what the status line says about the batch at phase.
+//
+// A batch of one is not a sweep: nobody asked for a counter that reads 0/1, and
+// the node name is the whole question, so a single measurement says which node it
+// is measuring and then that it is done. This method is the one place that
+// distinction is allowed to show; everything else in the model treats a batch as
+// a batch.
+func (b *batch) message(phase batchPhase) string {
+	if b.node != "" {
+		switch phase {
+		case batchStarted, batchRunning:
+			// Still the same one node: the counter would only say 0/1 or 1/1.
+			return "正在测延迟 → " + b.node
+		case batchFinished:
+			return "已测完 " + b.node
+		}
+		// A cancelled single measurement reports how far it got like any other
+		// batch: stopping has nothing node-specific to say.
+	}
+	switch phase {
+	case batchStarted, batchRunning:
+		return fmt.Sprintf("正在测试 %d/%d", b.done, b.total)
+	case batchFinished:
+		return fmt.Sprintf("测试完成 %d/%d", b.done, b.total)
+	default:
+		return fmt.Sprintf("已取消测试（已测 %d/%d）", b.done, b.total)
+	}
 }
 
 type quitMsg struct{ err error }
@@ -295,13 +354,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// The core every 经节点 number came from is gone: stop asking it, and keep
 		// what it already said only as a memory that no longer holds.
 		m.cancelMeasure()
-		stale := m.markRelayStale()
+		invalidated := m.markRelayInvalidated()
 		if msg.err != nil {
 			m.fail(msg.err.Error())
 			return m, nil
 		}
 		m.failing = false
-		if stale > 0 {
+		if invalidated > 0 {
 			m.status = "已停止 · 经节点结果已失效"
 		} else {
 			m.status = "已停止"
@@ -559,96 +618,87 @@ func (m *model) measureVisible() (tea.Model, tea.Cmd) {
 // batches over the same nodes would only race each other.
 func (m *model) beginMeasure(names []string) tea.Cmd {
 	m.cancelMeasure()
-	m.gen++
+	m.batchID++
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.measuring = make(map[string]bool, len(names))
 	for _, name := range names {
 		m.measuring[name] = true
 	}
-	m.run = &measureRun{
-		gen:     m.gen,
+	m.batch = &batch{
+		batchID: m.batchID,
+		node:    singleNode(names),
 		total:   len(names),
 		results: m.session.MeasureMany(ctx, names),
 		cancel:  cancel,
 	}
 
 	m.failing = false
-	if m.run.total == 1 {
-		m.status = "正在测延迟 → " + names[0]
-	} else {
-		m.status = m.progress()
-	}
+	m.status = m.batch.message(batchStarted)
 	return m.nextResultCmd()
+}
+
+// singleNode is the name a batch measures on its own, or "" when it is a sweep.
+func singleNode(names []string) string {
+	if len(names) == 1 {
+		return names[0]
+	}
+	return ""
 }
 
 // nextResultCmd reads one result out of the batch. A Bubble Tea command returns
 // exactly one message, so the update loop arms this again after every result and
 // the channel's close becomes measureDoneMsg.
 func (m *model) nextResultCmd() tea.Cmd {
-	run := m.run
+	running := m.batch
 	return func() tea.Msg {
-		result, ok := <-run.results
+		result, ok := <-running.results
 		if !ok {
-			return measureDoneMsg{gen: run.gen}
+			return measureDoneMsg{batchID: running.batchID}
 		}
-		return measuredMsg{gen: run.gen, result: result}
+		return measuredMsg{batchID: running.batchID, result: result}
 	}
-}
-
-// progress is what the status line says while a multi-node batch runs.
-func (m *model) progress() string {
-	return fmt.Sprintf("正在测试 %d/%d", m.run.done, m.run.total)
 }
 
 // handleMeasured files one arriving result. A result from a batch that was
 // cancelled or replaced is dropped: the newer batch is the one the user is
 // watching, and its numbers must not be overwritten by the older batch's stragglers.
 func (m *model) handleMeasured(msg measuredMsg) (tea.Model, tea.Cmd) {
-	if m.run == nil || msg.gen != m.run.gen {
+	if m.batch == nil || msg.batchID != m.batch.batchID {
 		return m, nil
 	}
 	delete(m.measuring, msg.result.Node)
-	delete(m.staleRelay, msg.result.Node)
+	delete(m.invalidatedRelay, msg.result.Node)
 	m.measurements[msg.result.Node] = msg.result
-	m.run.done++
+	m.batch.done++
 
-	if m.run.total == 1 {
-		// A one-node batch is the single measurement: the status line carries both
-		// readings, exactly as it did before batches existed.
-		m.showMeasurement(msg.result)
-	} else {
-		m.status = m.progress()
-	}
+	// The reading itself is drawn from m.measurements, so the message only has to
+	// keep the progress honest.
+	m.status = m.batch.message(batchRunning)
 	return m, m.nextResultCmd()
 }
 
 // handleMeasureDone closes out a batch whose channel is finished.
 func (m *model) handleMeasureDone(msg measureDoneMsg) (tea.Model, tea.Cmd) {
-	if m.run == nil || msg.gen != m.run.gen {
+	if m.batch == nil || msg.batchID != m.batch.batchID {
 		return m, nil
 	}
-	done, total := m.run.done, m.run.total
+	finished := m.batch.message(batchFinished)
 	m.cancelMeasure()
-
-	// A one-node batch is the single measurement, and its reading is already the
-	// status line; a "完成" line would only throw that reading away.
-	if total > 1 {
-		m.failing = false
-		m.status = fmt.Sprintf("测试完成 %d/%d", done, total)
-	}
+	m.failing = false
+	m.status = finished
 	return m, nil
 }
 
 // cancelBatch stops a running batch and says how far it got.
 func (m *model) cancelBatch() (tea.Model, tea.Cmd) {
-	if m.run == nil {
+	if m.batch == nil {
 		return m, nil
 	}
-	done, total := m.run.done, m.run.total
+	cancelled := m.batch.message(batchCancelled)
 	m.cancelMeasure()
 	m.failing = false
-	m.status = fmt.Sprintf("已取消测试（已测 %d/%d）", done, total)
+	m.status = cancelled
 	return m, nil
 }
 
@@ -659,11 +709,11 @@ func (m *model) cancelBatch() (tea.Model, tea.Cmd) {
 // the rows are allowed to move: the numbers it produced are final, so the order
 // is rebuilt once, here, instead of between two results.
 func (m *model) cancelMeasure() {
-	if m.run == nil {
+	if m.batch == nil {
 		return
 	}
-	m.run.cancel()
-	m.run = nil
+	m.batch.cancel()
+	m.batch = nil
 	m.measuring = make(map[string]bool)
 	m.applyFilter()
 }
@@ -676,79 +726,94 @@ func (m *model) clearRelay() {
 		result.Relay = core.RelayResult{}
 		m.measurements[name] = result
 	}
-	m.staleRelay = make(map[string]bool)
+	m.invalidatedRelay = make(map[string]bool)
 }
 
-// markRelayStale flags the 经节点 results that the core which just stopped
+// markRelayInvalidated flags the 经节点 results that the core which just stopped
 // produced, and reports how many it flagged.
-func (m *model) markRelayStale() int {
-	stale := 0
+func (m *model) markRelayInvalidated() int {
+	invalidated := 0
 	for name, result := range m.measurements {
 		switch result.Relay.Verdict {
 		case core.VerdictMeasured, core.VerdictFailed:
-			m.staleRelay[name] = true
-			stale++
+			m.invalidatedRelay[name] = true
+			invalidated++
 		}
 	}
-	return stale
+	return invalidated
 }
 
-// showMeasurement puts one node's readings in the status line, both values
-// always, so the narrow layout never hides half the answer. The node name is
-// appended when the cursor has moved elsewhere meanwhile, so a number is never
-// attributed to the wrong row.
-func (m *model) showMeasurement(result core.Measurement) {
-	text := "握手 " + handshakeReading(result.Handshake) + " · 经节点 " + relayReading(result.Relay)
-	if current, ok := m.current(); !ok || current.Name != result.Node {
-		text += " · " + result.Node
-	}
-	if result.Handshake.Verdict == core.VerdictFailed || result.Relay.Verdict == core.VerdictFailed {
-		m.fail(text)
-		return
-	}
-	m.failing = false
-	m.status = text
+// reading is one column's verdict, rendered once for the two places it is shown.
+//
+// A cell has room for one number or one mark; the status line has room for the
+// words. Both come out of one switch per column, so the cell and the reading
+// segment at the bottom of the screen cannot disagree about what a verdict means.
+type reading struct {
+	// cell is the few characters the column itself holds.
+	cell string
+	// segment is what the status line says, label included: the label belongs to
+	// the reading because a failed relay says "经节点失败: 超时", not
+	// "经节点 失败: 超时".
+	segment string
+	// style draws both.
+	style lipgloss.Style
 }
 
-// relayReading renders a 经节点延迟 result as the words the status line uses.
+// relayReading maps a 经节点延迟 result onto the cell the column draws and the
+// words the status line uses for it.
 //
 // The reasons for having no number are spelled out differently on purpose: a
 // stopped core is something the user can fix, an unsupported backend is not, and
 // neither is a failure of the node.
-func relayReading(result core.RelayResult) string {
+//
+// 失效 wins over everything: a number produced by a core that has stopped keeps
+// its digits but loses its colour and its alarm, because it no longer describes
+// the core that runs now.
+func relayReading(invalidated bool, result core.RelayResult) reading {
+	var out reading
 	switch result.Verdict {
 	case core.VerdictMeasured:
-		return formatLatency(result.Latency)
+		number := formatLatency(result.Latency)
+		out = reading{cell: number, segment: "经节点 " + number, style: bandStyle(relayBand(result.Latency))}
 	case core.VerdictFailed:
+		out = reading{cell: "✗", segment: "经节点失败", style: errStyle}
+		// The core's own wording wins when it gave one: it knows why the request
+		// through this node failed and the bare word 失败 would not say it.
 		if result.Err != nil {
-			return "经节点失败: " + result.Err.Error()
+			out.segment += ": " + result.Err.Error()
 		}
-		return "经节点失败"
 	case core.VerdictUnsupported:
-		return "不支持"
+		out = reading{cell: "不支持", segment: "经节点 不支持", style: dimStyle}
 	case core.VerdictNeedsCore:
-		return "需要先启动内核"
+		out = reading{cell: unmeasuredMark, segment: "经节点 需要先启动内核", style: dimStyle}
 	case core.VerdictNotApplicable:
-		return "不适用"
+		out = reading{cell: unmeasuredMark, segment: "经节点 不适用", style: dimStyle}
 	default:
-		return "未测"
+		out = reading{cell: unmeasuredMark, segment: "经节点 " + unmeasuredMark, style: dimStyle}
 	}
+	if invalidated {
+		out.style = dimStyle
+	}
+	return out
 }
 
-// handshakeReading renders a handshake result as the words the status line uses.
-func handshakeReading(result core.HandshakeResult) string {
+// handshakeReading maps a 握手延迟 result onto the cell the column draws and the
+// words the status line uses for it.
+func handshakeReading(result core.HandshakeResult) reading {
 	switch result.Verdict {
 	case core.VerdictMeasured:
-		return formatLatency(result.Latency)
+		number := formatLatency(result.Latency)
+		return reading{cell: number, segment: "握手 " + number, style: bandStyle(handshakeBand(result.Latency))}
 	case core.VerdictFailed:
+		reason := "连接失败"
 		if result.Err != nil {
-			return result.Err.Error()
+			reason = result.Err.Error()
 		}
-		return "连接失败"
+		return reading{cell: "✗", segment: "握手 " + reason, style: errStyle}
 	case core.VerdictNotApplicable:
-		return "不适用（UDP 传输节点）"
+		return reading{cell: unmeasuredMark, segment: "握手 不适用（UDP 传输节点）", style: dimStyle}
 	default:
-		return "未测"
+		return reading{cell: unmeasuredMark, segment: "握手 " + unmeasuredMark, style: dimStyle}
 	}
 }
 
@@ -910,13 +975,9 @@ func nodeMatches(node subscription.Node, needle string) bool {
 }
 
 func (m *model) listHeight() int {
-	// header (3) + footer (2) + search line (1)
-	reserved := 6
-	if m.showsHandshakeColumn() || m.showsRelayColumn() {
-		// The column header takes one of the rows the list can use.
-		reserved++
-	}
-	height := m.height - reserved
+	// The column header takes one of the rows the list can use, and the 经节点
+	// column is drawn at every width, so that row is always spent.
+	height := m.height - reservedRows
 	if height < 3 {
 		height = 3
 	}
@@ -980,10 +1041,8 @@ func (m *model) renderList() string {
 	indexWidth := len(fmt.Sprintf("%d", len(m.nodes)))
 
 	var builder strings.Builder
-	if m.showsHandshakeColumn() || m.showsRelayColumn() {
-		builder.WriteString(m.renderColumnHeader())
-		builder.WriteString("\n")
-	}
+	builder.WriteString(m.renderColumnHeader())
+	builder.WriteString("\n")
 	for position := start; position < end; position++ {
 		node := m.nodes[m.visible[position]]
 		builder.WriteString(m.renderRow(node, m.visible[position], indexWidth, position == m.cursor, node.Name == activeName))
@@ -1042,45 +1101,29 @@ func (m *model) renderNumbers(node subscription.Node) string {
 		builder.WriteString(" ")
 		builder.WriteString(m.renderHandshakeCell(node))
 	}
-	if m.showsRelayColumn() {
-		builder.WriteString(" ")
-		builder.WriteString(m.renderRelayCell(node))
-	}
+	// The 经节点 column is drawn at every width: a list that shows no number at
+	// all says nothing about which node to pick, which is why the numbers exist.
+	builder.WriteString(" ")
+	builder.WriteString(m.renderRelayCell(node))
 	return builder.String()
 }
 
 // numericWidth is the display width renderNumbers needs, separators included.
 func (m *model) numericWidth() int {
-	width := 0
+	width := 1 + relayWidth
 	if m.showsHandshakeColumn() {
 		width += 1 + handshakeWidth
-	}
-	if m.showsRelayColumn() {
-		width += 1 + relayWidth
 	}
 	return width
 }
 
-// renderHandshakeCell draws the 握手 column for one node: 未测 and 不适用 are
-// both "—" (an unmeasured node and a UDP 传输节点 are equally not-broken),
-// 进行中 is "…", success is the millisecond count, and failure is "✗".
+// renderHandshakeCell draws the 握手 column for one node.
 func (m *model) renderHandshakeCell(node subscription.Node) string {
 	if m.measuring[node.Name] {
-		return dimStyle.Render(padLeft("…", handshakeWidth))
+		return dimStyle.Render(padLeft(measuringMark, handshakeWidth))
 	}
-	result, ok := m.measurements[node.Name]
-	if !ok {
-		return dimStyle.Render(padLeft("—", handshakeWidth))
-	}
-	switch result.Handshake.Verdict {
-	case core.VerdictMeasured:
-		text := padLeft(formatLatency(result.Handshake.Latency), handshakeWidth)
-		return bandStyle(handshakeBand(result.Handshake.Latency)).Render(text)
-	case core.VerdictFailed:
-		return errStyle.Render(padLeft("✗", handshakeWidth))
-	default:
-		return dimStyle.Render(padLeft("—", handshakeWidth))
-	}
+	reading := handshakeReading(m.measurements[node.Name].Handshake)
+	return reading.style.Render(padLeft(reading.cell, handshakeWidth))
 }
 
 // renderColumnHeader labels the numeric columns above the rows. Each label is
@@ -1090,9 +1133,7 @@ func (m *model) renderColumnHeader() string {
 	if m.showsHandshakeColumn() {
 		cells = append(cells, padLeft("握手", handshakeWidth))
 	}
-	if m.showsRelayColumn() {
-		cells = append(cells, padLeft("经节点", relayWidth))
-	}
+	cells = append(cells, padLeft("经节点", relayWidth))
 	return dimStyle.Render(padLeft(strings.Join(cells, " "), m.width))
 }
 
@@ -1100,69 +1141,20 @@ func (m *model) renderColumnHeader() string {
 //
 // It is the column the narrow layout gives up: the 经节点 number is the one that
 // decides between two nodes, and on a small terminal seven more cells of node
-// name are worth more than a second number. This method and its neighbour are
-// the only place the layout is decided — the row, the column header and the
-// width budget all ask these two questions instead of measuring the terminal
-// themselves.
+// name are worth more than a second number. This method is the whole layout
+// seam — the row, the column header and the width budget all ask it instead of
+// measuring the terminal themselves.
 func (m *model) showsHandshakeColumn() bool {
 	return m.width >= twoColumnWidth
 }
 
-// showsRelayColumn reports whether the 经节点 column is rendered. It is drawn at
-// every width: a list that shows no number at all says nothing about which node
-// to pick, which is the whole reason the numbers exist.
-func (m *model) showsRelayColumn() bool {
-	return true
-}
-
 // renderRelayCell draws the 经节点 column for one node.
-//
-// 未测, 不适用 and 需要内核 are all "—": none of them is a statement about the
-// node, and a stopped core is not a broken node. 不支持 is spelled out because
-// starting the core will never change it, success is the millisecond count, and
-// failure is "✗" — the one state that does blame the node.
 func (m *model) renderRelayCell(node subscription.Node) string {
 	if m.measuring[node.Name] {
-		return dimStyle.Render(padLeft("…", relayWidth))
+		return dimStyle.Render(padLeft(measuringMark, relayWidth))
 	}
-	result, ok := m.measurements[node.Name]
-	if !ok {
-		return dimStyle.Render(padLeft("—", relayWidth))
-	}
-	style := relayCellStyle(m.staleRelay[node.Name], result.Relay)
-	return style.Render(relayCellText(result.Relay))
-}
-
-// relayCellText is the characters one 经节点 result puts in its column.
-func relayCellText(result core.RelayResult) string {
-	switch result.Verdict {
-	case core.VerdictMeasured:
-		return padLeft(formatLatency(result.Latency), relayWidth)
-	case core.VerdictFailed:
-		return padLeft("✗", relayWidth)
-	case core.VerdictUnsupported:
-		return padLeft("不支持", relayWidth)
-	default:
-		return padLeft("—", relayWidth)
-	}
-}
-
-// relayCellStyle is the style a 经节点 cell is drawn in.
-//
-// 失效 wins over everything: a number produced by a core that has stopped keeps
-// its digits but loses its colour and its alarm, because it no longer describes
-// the core that runs now.
-func relayCellStyle(stale bool, result core.RelayResult) lipgloss.Style {
-	switch {
-	case stale:
-		return dimStyle
-	case result.Verdict == core.VerdictMeasured:
-		return bandStyle(relayBand(result.Latency))
-	case result.Verdict == core.VerdictFailed:
-		return errStyle
-	default:
-		return dimStyle
-	}
+	reading := relayReading(m.invalidatedRelay[node.Name], m.measurements[node.Name].Relay)
+	return reading.style.Render(padLeft(reading.cell, relayWidth))
 }
 
 // latencyBand is how a latency reading is coloured.
@@ -1213,13 +1205,13 @@ func bandStyle(band latencyBand) lipgloss.Style {
 }
 
 // formatLatency renders a duration the way the list and the status line show it.
+//
+// It rounds to whole milliseconds and stops there. A loopback handshake can
+// honestly measure less than a millisecond, and reporting 1ms for that would be
+// inventing a number nobody took; the columns keep their fixed width, so the
+// shorter reading costs nothing.
 func formatLatency(latency time.Duration) string {
-	ms := latency.Round(time.Millisecond).Milliseconds()
-	if ms < 1 {
-		// A sub-millisecond loopback handshake is still a real reading.
-		ms = 1
-	}
-	return fmt.Sprintf("%dms", ms)
+	return fmt.Sprintf("%dms", latency.Round(time.Millisecond).Milliseconds())
 }
 
 func padRight(text string, width int) string {
@@ -1236,15 +1228,113 @@ func padLeft(text string, width int) string {
 	return text
 }
 
+// renderStatus draws the bottom line: the transient message on the left and the
+// cursor node's readings on the right.
+//
+// The message is what just happened — progress, 已启动, 已取消, an error — and it
+// scrolls away with the next one. The readings are not: they are both numbers for
+// the node under the cursor, at any width, and they are rebuilt from the model on
+// every frame, so moving the cursor, pressing o and a result landing all show up
+// without anyone having to remember to refresh them. When the row runs out of
+// room the message is what gets cut, because the readings are the requirement.
 func (m *model) renderStatus() string {
+	readings := m.readings()
+	message := m.message()
+	style := m.messageStyle()
+
+	width := m.width - runewidth.StringWidth(statusIndent)
+	if width <= 0 {
+		return statusIndent + truncatePlain(message, width)
+	}
+	if len(readings) == 0 {
+		return statusIndent + style.Render(truncatePlain(message, width))
+	}
+
+	needed := readingsWidth(readings)
+	if needed >= width {
+		// Even on its own the readings do not fit: they are cut and the message
+		// gives way entirely.
+		return statusIndent + renderReadings(readings, width)
+	}
+
+	text := truncatePlain(message, width-needed-1)
+	gap := width - runewidth.StringWidth(text) - needed
+	return statusIndent + style.Render(text) + strings.Repeat(" ", gap) + renderReadings(readings, needed)
+}
+
+// message is the transient left-hand segment of the status line.
+func (m *model) message() string {
 	if m.searching {
-		return searchBox.Render("搜索: " + m.query + "█")
+		return "搜索: " + m.query + "█"
 	}
-	text := truncatePlain(m.status, m.width-2)
-	if m.failing {
-		return "  " + errStyle.Render(text)
+	return m.status
+}
+
+// messageStyle is how the message is drawn: an error is red, the search box has
+// its own colour, and everything else is the quiet grey of secondary text.
+func (m *model) messageStyle() lipgloss.Style {
+	switch {
+	case m.searching:
+		return searchBox
+	case m.failing:
+		return errStyle
+	default:
+		return statusStyle
 	}
-	return "  " + statusStyle.Render(text)
+}
+
+// readings is both readings for the node under the cursor: what the status line
+// is required to carry at every width.
+func (m *model) readings() []reading {
+	node, ok := m.current()
+	if !ok {
+		return nil
+	}
+	result := m.measurements[node.Name]
+	return []reading{
+		handshakeReading(result.Handshake),
+		relayReading(m.invalidatedRelay[node.Name], result.Relay),
+	}
+}
+
+// readingsWidth is the plain display width the readings need, separator included.
+func readingsWidth(parts []reading) int {
+	width := 0
+	for index, part := range parts {
+		if index > 0 {
+			width += runewidth.StringWidth(readingsSeparator)
+		}
+		width += runewidth.StringWidth(part.segment)
+	}
+	return width
+}
+
+// renderReadings draws the readings cut to width, left to right: a column that
+// does not fit at all is dropped with its label, and the last one is cut where the
+// row ends.
+func renderReadings(parts []reading, width int) string {
+	var builder strings.Builder
+	left := width
+	for index, part := range parts {
+		if left <= 0 {
+			break
+		}
+		if index > 0 {
+			separatorWidth := runewidth.StringWidth(readingsSeparator)
+			if separatorWidth > left {
+				break
+			}
+			builder.WriteString(dimStyle.Render(readingsSeparator))
+			left -= separatorWidth
+		}
+		text := part.segment
+		if runewidth.StringWidth(text) > left {
+			text = runewidth.Truncate(text, left, "…")
+		}
+		builder.WriteString(part.style.Render(text))
+		left -= runewidth.StringWidth(text)
+	}
+	return builder.String()
 }
 
 func (m *model) renderHelp() string {

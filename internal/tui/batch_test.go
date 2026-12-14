@@ -144,8 +144,71 @@ func TestSweepProgressAdvancesWithEveryResult(t *testing.T) {
 	if len(m.measuring) != 0 {
 		t.Errorf("测试结束后不应还有进行中标记，实际 %v", m.measuring)
 	}
-	if m.run != nil {
+	if m.batch != nil {
 		t.Error("测试结束后不应还有批量测试")
+	}
+}
+
+// TestTheStatusLineFollowsTheCursorAfterASweep pins the status line's promise: it
+// carries the cursor node's two readings at every width, not only after a one-node
+// t, and moving the cursor is enough to change them.
+func TestTheStatusLineFollowsTheCursorAfterASweep(t *testing.T) {
+	session := &fakeSession{nodes: testNodes(), results: map[string]core.Measurement{
+		"HK-01": measured("HK-01", 245),
+		"JP-01": measured("JP-01", 80),
+		"SG-01": measured("SG-01", 400),
+	}}
+	m := newTestModel(t, session, false)
+	pressSweep(t, m)
+
+	readings := []string{"经节点 245ms", "经节点 80ms", "经节点 400ms"}
+	for _, width := range []int{120, 80} {
+		m.width = width
+		for index, want := range readings {
+			m.cursor = index
+			line := statusLine(t, m)
+			if !strings.Contains(line, "握手 12ms") || !strings.Contains(line, want) {
+				t.Errorf("宽度 %d、光标第 %d 行时状态行应当给出该节点的读数，实际 %q", width, index, line)
+			}
+		}
+	}
+
+	// Sorting is not a reading event, but the rows move under the cursor: the
+	// readings stay with the node the cursor is still on, not with the row.
+	m.width = 120
+	m.cursor = 2 // SG-01, which the relay order moves up
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")})
+	if got := cursorNodeName(t, m); got != "SG-01" {
+		t.Fatalf("排序后光标应当仍在 SG-01 上，实际 %s", got)
+	}
+	if line := statusLine(t, m); !strings.Contains(line, "经节点 400ms") {
+		t.Errorf("排序后状态行应当仍是光标节点的读数，实际 %q", line)
+	}
+}
+
+// TestASingleMeasurementKeepsItsReadingsInTheSegment pins what the one-shot case
+// is: the message says what just happened, and the numbers live in the readings
+// segment instead of being repeated (or suffixed with the node name) in the
+// message.
+func TestASingleMeasurementKeepsItsReadingsInTheSegment(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if cmd == nil {
+		t.Fatal("t 应当返回一个读取结果的命令")
+	}
+	for cmd != nil {
+		_, cmd = step(t, m, cmd)
+	}
+
+	line := statusLine(t, m)
+	if !strings.Contains(line, "已测完 HK-01") {
+		t.Errorf("测完一个节点应当说明测完了哪个，实际 %q", line)
+	}
+	if !strings.HasSuffix(line, "握手 12ms · 经节点 245ms") {
+		t.Errorf("状态行应当以光标节点的读数结尾，实际 %q", line)
+	}
+	if count := strings.Count(line, "12ms"); count != 1 {
+		t.Errorf("读数只应出现一次，实际 %d 次: %q", count, line)
 	}
 }
 
@@ -157,7 +220,7 @@ func TestEscCancelsTheSweepAndKeepsWhatWasMeasured(t *testing.T) {
 
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	if m.run != nil {
+	if m.batch != nil {
 		t.Fatal("Esc 之后不应还有进行中的批量测试")
 	}
 	if session.batchCtx.Err() == nil {
@@ -211,7 +274,7 @@ func TestEscWhileSearchingClearsTheSearchOnly(t *testing.T) {
 	if m.searching {
 		t.Fatal("搜索态的 Esc 应当退出搜索")
 	}
-	if m.run == nil {
+	if m.batch == nil {
 		t.Fatal("搜索态的 Esc 只清搜索，不应取消批量测试")
 	}
 	if session.batchCtx.Err() != nil {
@@ -243,8 +306,8 @@ func TestPressingSweepAgainRestartsIt(t *testing.T) {
 	// The cancelled batch's straggler must not write over the new batch.
 	m.Update(straggler)
 	assertStatus(t, m, "正在测试 0/3")
-	if m.run == nil || m.run.done != 0 {
-		t.Fatalf("旧批次的结果不应计入新批次，实际 %+v", m.run)
+	if m.batch == nil || m.batch.done != 0 {
+		t.Fatalf("旧批次的结果不应计入新批次，实际 %+v", m.batch)
 	}
 
 	_, cmd = stepResult(t, m, cmd)
@@ -289,7 +352,7 @@ func TestStoppingTheCoreCancelsTheSweepAndDimsRelays(t *testing.T) {
 	if firstCtx.Err() == nil {
 		t.Fatal("停止内核应当取消进行中的批量测试")
 	}
-	if m.run != nil {
+	if m.batch != nil {
 		t.Fatal("停止内核后不应还有批量测试在跑")
 	}
 	assertStatus(t, m, "经节点结果已失效")
@@ -303,15 +366,15 @@ func TestStoppingTheCoreCancelsTheSweepAndDimsRelays(t *testing.T) {
 	}
 
 	stored := m.measurements[measured.Node].Relay
-	if !m.staleRelay[measured.Node] {
+	if !m.invalidatedRelay[measured.Node] {
 		t.Fatal("停止内核后经节点结果应当标记为失效")
 	}
 	// 失效 is drawn faint rather than in the latency colour: the digits are still
 	// there, but they no longer describe the core that runs now.
-	if !relayCellStyle(true, stored).GetFaint() {
+	if !relayReading(true, stored).style.GetFaint() {
 		t.Error("失效的经节点数字应当变暗")
 	}
-	if fresh := relayCellStyle(false, stored); fresh.GetFaint() {
+	if fresh := relayReading(false, stored).style; fresh.GetFaint() {
 		t.Error("没有失效的数字不应变暗")
 	} else if want := bandStyle(relayBand(stored.Latency)).GetForeground(); fresh.GetForeground() != want {
 		t.Errorf("没有失效的数字应当按延迟着色 %v，实际 %v", want, fresh.GetForeground())
@@ -436,7 +499,7 @@ func TestSweepKeepsTheListInteractive(t *testing.T) {
 	if len(session.switched) != 1 || session.switched[0] != "SG-01" {
 		t.Fatalf("应当切换到 SG-01，实际 %v", session.switched)
 	}
-	if m.run == nil || batchCtx.Err() != nil {
+	if m.batch == nil || batchCtx.Err() != nil {
 		t.Fatal("切换节点不应打扰进行中的批量测试")
 	}
 

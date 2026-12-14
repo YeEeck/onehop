@@ -381,6 +381,37 @@ func TestMeasureRelayReportsWhatTheCoreSaid(t *testing.T) {
 	}
 }
 
+// TestHasReadingIsOnlyTrueForAMeasuredNumber pins the predicate the list uses to
+// decide whether a result may rank a node: every other verdict means there is no
+// number, whether the attempt failed, was skipped or was never made.
+func TestHasReadingIsOnlyTrueForAMeasuredNumber(t *testing.T) {
+	for _, verdict := range []Verdict{
+		VerdictUnmeasured,
+		VerdictMeasured,
+		VerdictFailed,
+		VerdictNotApplicable,
+		VerdictUnsupported,
+		VerdictNeedsCore,
+	} {
+		want := verdict == VerdictMeasured
+		latency, ok := HandshakeResult{Verdict: verdict, Latency: 42 * time.Millisecond}.HasReading()
+		if ok != want {
+			t.Errorf("握手 %v: HasReading = %v，want %v", verdict, ok, want)
+		}
+		if ok && latency != 42*time.Millisecond {
+			t.Errorf("握手 %v: 读数 = %v，want 42ms", verdict, latency)
+		}
+
+		latency, ok = RelayResult{Verdict: verdict, Latency: 42 * time.Millisecond}.HasReading()
+		if ok != want {
+			t.Errorf("经节点 %v: HasReading = %v，want %v", verdict, ok, want)
+		}
+		if ok && latency != 42*time.Millisecond {
+			t.Errorf("经节点 %v: 读数 = %v，want 42ms", verdict, latency)
+		}
+	}
+}
+
 func TestMeasureUnknownNodeIsAnError(t *testing.T) {
 	session := newMeasureSession(t, []subscription.Node{
 		{Name: "A", Type: "ss", Server: "203.0.113.1", Port: 8388},

@@ -79,6 +79,27 @@ type RelayResult struct {
 	Err error
 }
 
+// HasReading reports the number this result carries, if it carries one.
+//
+// Only VerdictMeasured does: every other verdict means the attempt produced no
+// usable number, whether because it failed, was skipped, or was never made. The
+// predicate lives here rather than at the call site so that "has a number" means
+// the same thing to the list, the status line and the ordering.
+func (r HandshakeResult) HasReading() (time.Duration, bool) {
+	if r.Verdict != VerdictMeasured {
+		return 0, false
+	}
+	return r.Latency, true
+}
+
+// HasReading reports the number this result carries, if it carries one.
+func (r RelayResult) HasReading() (time.Duration, bool) {
+	if r.Verdict != VerdictMeasured {
+		return 0, false
+	}
+	return r.Latency, true
+}
+
 // Measurement is everything onehop has measured for a single node.
 //
 // It is a struct with one field per metric rather than a single number, so that

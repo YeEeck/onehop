@@ -417,6 +417,17 @@ func rowLine(t *testing.T, view, name string) string {
 	return ""
 }
 
+// statusLine is the rendered line between the list and the help: the one the
+// user reads as the status line.
+func statusLine(t *testing.T, m *model) string {
+	t.Helper()
+	lines := strings.Split(stripANSI(m.View()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("view 太短，没有状态行:\n%s", stripANSI(m.View()))
+	}
+	return lines[len(lines)-2]
+}
+
 // tailCells returns the last n display cells of a rendered line.
 func tailCells(line string, n int) string {
 	runes := []rune(line)
@@ -549,7 +560,7 @@ func TestRelayColumnShowsEveryState(t *testing.T) {
 		{"不支持", core.RelayResult{Verdict: core.VerdictUnsupported}, "不支持", "经节点 不支持"},
 		{"需要内核", core.RelayResult{Verdict: core.VerdictNeedsCore}, "—", "经节点 需要先启动内核"},
 		{"不适用", core.RelayResult{Verdict: core.VerdictNotApplicable}, "—", "经节点 不适用"},
-		{"未测", core.RelayResult{}, "—", "经节点 未测"},
+		{"未测", core.RelayResult{}, "—", "经节点 —"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -582,6 +593,49 @@ func TestRelayColumnShowsEveryState(t *testing.T) {
 				t.Errorf("状态栏应当包含 %q，实际:\n%s", tc.wantStatus, view)
 			}
 		})
+	}
+}
+
+// TestSubMillisecondReadingsAreShownHonestly pins the number, not a floor: a
+// loopback handshake can honestly measure less than a millisecond, and 1ms would
+// be a reading nobody took.
+func TestSubMillisecondReadingsAreShownHonestly(t *testing.T) {
+	session := &fakeSession{nodes: testNodes(), results: map[string]core.Measurement{
+		"HK-01": {
+			Node:      "HK-01",
+			Handshake: core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 0},
+			Relay:     core.RelayResult{Verdict: core.VerdictMeasured, Latency: 300 * time.Microsecond},
+		},
+	}}
+	m := newTestModel(t, session, false)
+	pressMeasure(t, m)
+
+	handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01"))
+	if handshake != "0ms" || relay != "0ms" {
+		t.Errorf("不足 1ms 的读数应当如实显示 0ms，实际 %q / %q", handshake, relay)
+	}
+	if line := statusLine(t, m); !strings.Contains(line, "握手 0ms") || !strings.Contains(line, "经节点 0ms") {
+		t.Errorf("状态行也应当如实显示 0ms，实际 %q", line)
+	}
+}
+
+// TestTheMessageGivesWayToTheReadings pins the priority of the two segments: the
+// readings are the requirement, so a long message is what gets cut.
+func TestTheMessageGivesWayToTheReadings(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+	pressMeasure(t, m)
+	m.status = "已启动: HK-01（127.0.0.1:7890）"
+
+	m.width = 44
+	line := statusLine(t, m)
+	if !strings.HasSuffix(line, "握手 12ms · 经节点 245ms") {
+		t.Errorf("状态行应当以光标节点的读数结尾，实际 %q", line)
+	}
+	if width := runewidth.StringWidth(line); width != m.width {
+		t.Errorf("状态行应当正好占满 %d 列，实际 %d 列: %q", m.width, width, line)
+	}
+	if strings.Contains(line, "127.0.0.1") {
+		t.Errorf("放不下时应当截断消息，实际 %q", line)
 	}
 }
 
@@ -696,11 +750,12 @@ func TestHandshakeResultsFollowTheNodeNameWhenFiltered(t *testing.T) {
 		t.Fatalf("HK-01 应当显示 12ms / 245ms，实际 %q / %q", handshake, relay)
 	}
 
-	// Filter it away: the remaining row must not inherit its readings.
+	// Filter it away: the remaining row must not inherit its readings. Only the
+	// list is asked: the status line keeps naming the node it is measuring.
 	m.query = "jp"
 	m.applyFilter()
-	if view := stripANSI(m.View()); strings.Contains(view, "HK-01") {
-		t.Fatalf("过滤后不应再出现 HK-01:\n%s", view)
+	if list := stripANSI(m.renderList()); strings.Contains(list, "HK-01") {
+		t.Fatalf("过滤后列表里不应再出现 HK-01:\n%s", list)
 	}
 	if handshake, relay := numericCells(t, rowLine(t, m.View(), "JP-01")); handshake != "—" || relay != "—" {
 		t.Errorf("JP-01 与 HK-01 无关，应当仍未测，实际 %q / %q", handshake, relay)

@@ -87,8 +87,8 @@ func relayRanksBefore(a, b string, measurements map[string]core.Measurement) boo
 // for a number that has not changed.
 func relayLatency(name string, measurements map[string]core.Measurement) (time.Duration, bool) {
 	result, ok := measurements[name]
-	if !ok || result.Relay.Verdict != core.VerdictMeasured {
+	if !ok {
 		return 0, false
 	}
-	return result.Relay.Latency, true
+	return result.Relay.HasReading()
 }
