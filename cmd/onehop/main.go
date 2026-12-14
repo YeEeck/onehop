@@ -91,8 +91,8 @@ const usageText = "onehop — 从 mihomo/Clash 订阅里挑一个节点，在本
 	"      --core <path>        mihomo 内核路径（默认自动查找，含随包内核）\n" +
 	"      --data-dir <path>    运行数据目录（默认 ~/.local/share/onehop）\n" +
 	"      --keep               退出时保留内核，并打印 PID 与代理地址\n" +
-	"      --relay-target <url> 经节点延迟的测试目标（默认 https://www.google.com/generate_204）\n" +
-	"      --relay-timeout <d>  经节点延迟的单次超时（默认 5s）\n" +
+	"      --test-url <url>     经节点延迟的测试目标（默认 https://www.google.com/generate_204）\n" +
+	"      --test-timeout <d>   经节点延迟的单次超时（默认 5s）\n" +
 	"      --no-provider        不下载 http(s) proxy-providers\n" +
 	"      --max-depth <n>      proxy-providers 递归深度（默认 4）\n\n" +
 	"list / check 选项:\n" +
@@ -151,8 +151,8 @@ func cmdRun(args []string) error {
 	corePath := fs.String("core", "", "mihomo 内核路径")
 	dataDir := fs.String("data-dir", "", "运行数据目录")
 	keep := fs.Bool("keep", false, "退出时保留内核")
-	relayTarget := fs.String("relay-target", core.DefaultRelayTarget, "经节点延迟的测试目标 URL")
-	relayTimeout := fs.Duration("relay-timeout", core.DefaultRelayTimeout, "经节点延迟的单次超时")
+	relayTarget := fs.String("test-url", core.DefaultRelayTarget, "经节点延迟的测试目标 URL")
+	relayTimeout := fs.Duration("test-timeout", core.DefaultRelayTimeout, "经节点延迟的单次超时")
 
 	_ = fs.Parse(args)
 
