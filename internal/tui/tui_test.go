@@ -2,12 +2,18 @@ package tui
 
 import (
 	"context"
+	"errors"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 
 	"onehop/internal/core"
+	"onehop/internal/probe"
 	"onehop/internal/subscription"
 )
 
@@ -23,6 +29,13 @@ type fakeSession struct {
 	switched  []string
 	stopped   int
 	restarted []string
+
+	// measured records every node the UI asked to measure, in order.
+	measured   []string
+	measureErr error
+	// results overrides what a measurement returns; a node without an entry
+	// is reported as a 12ms handshake.
+	results map[string]core.Measurement
 }
 
 func (f *fakeSession) Nodes() []subscription.Node { return f.nodes }
@@ -58,6 +71,20 @@ func (f *fakeSession) Restart(_ context.Context, node string) error {
 	f.selected = node
 	f.running = true
 	return nil
+}
+
+func (f *fakeSession) Measure(_ context.Context, node string) (core.Measurement, error) {
+	f.measured = append(f.measured, node)
+	if f.measureErr != nil {
+		return core.Measurement{}, f.measureErr
+	}
+	if result, ok := f.results[node]; ok {
+		return result, nil
+	}
+	return core.Measurement{
+		Node:      node,
+		Handshake: core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 12 * time.Millisecond},
+	}, nil
 }
 
 func testNodes() []subscription.Node {
@@ -297,6 +324,25 @@ func TestNarrowWidthDoesNotPanic(t *testing.T) {
 			t.Fatalf("宽度 %d 时渲染为空", width)
 		}
 	}
+
+	// The 握手 column keeps its fixed width, so it has to survive any terminal.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if cmd == nil {
+		t.Fatal("t 应当返回一个测量命令")
+	}
+	for _, width := range []int{20, 40, 80, 200} {
+		m.width = width
+		if view := m.View(); view == "" {
+			t.Fatalf("测量中宽度 %d 时渲染为空", width)
+		}
+	}
+	m.Update(cmd())
+	for _, width := range []int{20, 40, 80, 200} {
+		m.width = width
+		if view := m.View(); view == "" {
+			t.Fatalf("测量后宽度 %d 时渲染为空", width)
+		}
+	}
 }
 
 // TestRenderSnapshot logs the rendered screen so the layout can be reviewed
@@ -325,4 +371,282 @@ func TestRenderSnapshot(t *testing.T) {
 	m.state = session.State()
 
 	t.Log("\n" + m.View())
+}
+
+// ansiPattern matches the colour escapes lipgloss emits, so assertions can look
+// at the text a user actually reads instead of at renderer details. lipgloss
+// drops the escapes when stdout is not a terminal, so this must also be safe on
+// plain text.
+var ansiPattern = regexp.MustCompile("\u001b\\[[0-9;]*m")
+
+func stripANSI(text string) string { return ansiPattern.ReplaceAllString(text, "") }
+
+// rowLine returns the rendered list row for a node with the colour escapes
+// removed. Rows start below the three header lines, so the header cannot be
+// mistaken for a row.
+func rowLine(t *testing.T, view, name string) string {
+	t.Helper()
+	lines := strings.Split(stripANSI(view), "\n")
+	if len(lines) > 4 {
+		lines = lines[4:]
+	}
+	for _, line := range lines {
+		if strings.Contains(line, name) {
+			return line
+		}
+	}
+	t.Fatalf("列表里没有 %s 这一行:\n%s", name, view)
+	return ""
+}
+
+// pressMeasure presses t, runs the command it returns and feeds the result back
+// in, which is what the Bubble Tea runtime does.
+func pressMeasure(t *testing.T, m *model) core.Measurement {
+	t.Helper()
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if cmd == nil {
+		t.Fatal("t 应当返回一个测量命令")
+	}
+	msg := cmd()
+	measured, ok := msg.(measuredMsg)
+	if !ok {
+		t.Fatalf("t 应当返回 measuredMsg，实际 %T", msg)
+	}
+	m.Update(msg)
+	return measured.result
+}
+
+func TestHandshakeColumnShowsEveryState(t *testing.T) {
+	t.Run("未测", func(t *testing.T) {
+		m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+		if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "—") {
+			t.Errorf("未测时握手列应当是 —，实际 %q", row)
+		}
+	})
+
+	t.Run("进行中", func(t *testing.T) {
+		m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+		if cmd == nil {
+			t.Fatal("t 应当返回一个测量命令")
+		}
+		if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "…") {
+			t.Errorf("测量中握手列应当是 …，实际 %q", row)
+		}
+	})
+
+	cases := []struct {
+		name       string
+		result     core.HandshakeResult
+		wantCell   string
+		wantStatus string
+	}{
+		{"成功", core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 12 * time.Millisecond}, "12ms", "握手 12ms"},
+		{"解析失败", core.HandshakeResult{Verdict: core.VerdictFailed, Err: probe.ErrResolveFailed}, "✗", "握手 解析失败"},
+		{"超时", core.HandshakeResult{Verdict: core.VerdictFailed, Err: probe.ErrTimeout}, "✗", "握手 超时"},
+		{"连接失败", core.HandshakeResult{Verdict: core.VerdictFailed, Err: probe.ErrDialFailed}, "✗", "握手 连接失败"},
+		{"不适用", core.HandshakeResult{Verdict: core.VerdictNotApplicable}, "—", "握手 不适用"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &fakeSession{nodes: testNodes(), results: map[string]core.Measurement{
+				"HK-01": {Node: "HK-01", Handshake: tc.result},
+			}}
+			m := newTestModel(t, session, false)
+			pressMeasure(t, m)
+
+			row := rowLine(t, m.View(), "HK-01")
+			if !strings.HasSuffix(row, tc.wantCell) {
+				t.Errorf("握手列应当是 %q，实际 %q", tc.wantCell, row)
+			}
+			if tc.result.Verdict == core.VerdictNotApplicable && strings.Contains(row, "✗") {
+				t.Errorf("UDP 传输节点不应出现 ✗，实际 %q", row)
+			}
+			if view := stripANSI(m.View()); !strings.Contains(view, tc.wantStatus) {
+				t.Errorf("状态栏应当包含 %q，实际:\n%s", tc.wantStatus, view)
+			}
+		})
+	}
+}
+
+func TestTMeasuresOnlyTheCursorNode(t *testing.T) {
+	session := &fakeSession{nodes: testNodes()}
+	m := newTestModel(t, session, false)
+	m.cursor = 1 // JP-01
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if cmd == nil {
+		t.Fatal("t 应当返回一个测量命令")
+	}
+	if m.busy {
+		t.Fatal("测量不应把界面标记为忙碌")
+	}
+	msg := cmd()
+	if measured, ok := msg.(measuredMsg); !ok || measured.node != "JP-01" {
+		t.Fatalf("应当测 JP-01，实际 %#v", msg)
+	}
+	if len(session.measured) != 1 || session.measured[0] != "JP-01" {
+		t.Fatalf("只应测光标节点一次，实际 %v", session.measured)
+	}
+}
+
+func TestMeasuringKeepsTheListInteractive(t *testing.T) {
+	session := &fakeSession{nodes: testNodes()}
+	m := newTestModel(t, session, false)
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if cmd == nil {
+		t.Fatal("t 应当返回一个测量命令")
+	}
+
+	// Arrows must still move the cursor.
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.cursor != 1 {
+		t.Fatalf("测量中方向键应当照常移动，实际 cursor = %d", m.cursor)
+	}
+	if m.busy {
+		t.Fatal("测量中不应处于忙碌状态")
+	}
+
+	// Search must still open and close.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	if !m.searching {
+		t.Fatal("测量中仍应能进入搜索")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.searching {
+		t.Fatal("Esc 应当退出搜索")
+	}
+
+	// Enter must still start the core.
+	_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if startCmd == nil {
+		t.Fatal("测量中 Enter 仍应能启动内核")
+	}
+	if _, ok := startCmd().(startedMsg); !ok {
+		t.Fatal("Enter 应当返回 startedMsg")
+	}
+	if len(session.started) != 1 {
+		t.Fatalf("应当启动一次内核，实际 %d", len(session.started))
+	}
+}
+
+func TestHandshakeResultsFollowTheNodeNameWhenFiltered(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+
+	// Measure HK-01, the first row.
+	pressMeasure(t, m)
+	if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "12ms") {
+		t.Fatalf("HK-01 应当显示 12ms，实际 %q", row)
+	}
+
+	// Filter it away: the remaining row must not inherit its reading.
+	m.query = "jp"
+	m.applyFilter()
+	if view := stripANSI(m.View()); strings.Contains(view, "HK-01") {
+		t.Fatalf("过滤后不应再出现 HK-01:\n%s", view)
+	}
+	if row := rowLine(t, m.View(), "JP-01"); !strings.HasSuffix(row, "—") {
+		t.Errorf("JP-01 与 HK-01 无关，应当仍未测，实际 %q", row)
+	}
+
+	// Clearing the filter brings the earlier reading back.
+	m.query = ""
+	m.applyFilter()
+	if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "12ms") {
+		t.Errorf("清除过滤后 HK-01 仍应是 12ms，实际 %q", row)
+	}
+}
+
+func TestHandshakeColumnHeaderSitsAboveTheCells(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+	view := stripANSI(m.View())
+
+	header, row := -1, -1
+	for index, line := range strings.Split(view, "\n") {
+		if strings.TrimSpace(line) == "握手" {
+			header = index
+			if width := runewidth.StringWidth(line); width != m.width {
+				t.Errorf("列标题应当右对齐到第 %d 列，实际宽度 %d", m.width, width)
+			}
+		}
+		if row < 0 && strings.Contains(line, "HK-01") {
+			row = index
+		}
+	}
+	if header < 0 {
+		t.Fatalf("列表里应当有 握手 列标题:\n%s", view)
+	}
+	if row < 0 {
+		t.Fatalf("列表里应当有 HK-01 这一行:\n%s", view)
+	}
+	if header > row {
+		t.Errorf("列标题应当在节点行之上（标题第 %d 行，节点第 %d 行）", header, row)
+	}
+	if !strings.Contains(view, "t 握手") {
+		t.Error("帮助行应当提到 t")
+	}
+}
+
+func TestHandshakeColourThresholds(t *testing.T) {
+	cases := []struct {
+		latency time.Duration
+		want    latencyBand
+	}{
+		{0, bandFast},
+		{49 * time.Millisecond, bandFast},
+		{50 * time.Millisecond, bandWarn},
+		{149 * time.Millisecond, bandWarn},
+		{150 * time.Millisecond, bandSlow},
+		{3 * time.Second, bandSlow},
+	}
+	for _, tc := range cases {
+		if got := handshakeBand(tc.latency); got != tc.want {
+			t.Errorf("%v 应当属于 %v 档，实际 %v", tc.latency, tc.want, got)
+		}
+	}
+
+	fast := bandStyle(bandFast).GetForeground()
+	warn := bandStyle(bandWarn)
+	slow := bandStyle(bandSlow).GetForeground()
+	if want := goodStyle.GetForeground(); fast != want {
+		t.Errorf("快档应当是绿色 %v，实际 %v", want, fast)
+	}
+	if want := lipgloss.Color("214"); warn.GetForeground() != want {
+		t.Errorf("中档应当是黄色 %v，实际 %v", want, warn.GetForeground())
+	}
+	if want := errStyle.GetForeground(); slow != want {
+		t.Errorf("慢档应当是红色 %v，实际 %v", want, slow)
+	}
+	if fast == slow {
+		t.Error("快档与慢档必须是不同颜色")
+	}
+}
+
+func TestMeasureFailureIsReportedAndLeavesNoReading(t *testing.T) {
+	session := &fakeSession{nodes: testNodes(), measureErr: errors.New("没有名为 HK-01 的节点")}
+	m := newTestModel(t, session, false)
+
+	pressMeasure(t, m)
+
+	if view := stripANSI(m.View()); !strings.Contains(view, "握手失败") {
+		t.Errorf("会话报错时状态栏应当说明握手失败:\n%s", view)
+	}
+	if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "—") {
+		t.Errorf("没有结果时不应凭空显示读数，实际 %q", row)
+	}
+}
+
+func TestMeasureWithoutNodesExplainsItself(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+	m.query = "nothing-matches"
+	m.applyFilter()
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if cmd != nil {
+		t.Fatal("没有可测的节点时不应发起测量")
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "没有可测的节点") {
+		t.Errorf("应当提示没有可测的节点:\n%s", view)
+	}
 }

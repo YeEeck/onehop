@@ -30,6 +30,7 @@ type Session interface {
 	Switch(node string) error
 	Stop(ctx context.Context) error
 	Restart(ctx context.Context, node string) error
+	Measure(ctx context.Context, node string) (core.Measurement, error)
 }
 
 // Options is everything the UI needs to draw itself and drive the session.
@@ -63,9 +64,24 @@ var (
 	dimStyle    = lipgloss.NewStyle().Faint(true)
 	cursorStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
 	activeStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	// goodStyle is activeStyle's green without the bold: a whole column of bold
+	// numbers would shout louder than the node names.
+	goodStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	warnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 	statusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	searchBox   = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+)
+
+const (
+	// handshakeWidth is the fixed width of the 握手 column. Six cells hold the
+	// longest reading a probe can produce: "3000ms".
+	handshakeWidth = 6
+	// handshakeFast is the exclusive upper bound of the green band.
+	handshakeFast = 50 * time.Millisecond
+	// handshakeSlow is the exclusive upper bound of the yellow band; anything
+	// slower is red.
+	handshakeSlow = 150 * time.Millisecond
 )
 
 // Run starts the TUI and blocks until the user quits.
@@ -95,18 +111,20 @@ func Run(opts Options) (Outcome, error) {
 // newModel builds the initial state with no filter applied.
 func newModel(opts Options) *model {
 	m := &model{
-		session:  opts.Session,
-		nodes:    opts.Session.Nodes(),
-		config:   opts.ConfigPath,
-		listen:   opts.Listen,
-		port:     opts.Port,
-		coreName: opts.CoreName,
-		allowLAN: opts.AllowLAN,
-		keep:     opts.KeepOnExit,
-		warnings: opts.Warnings,
-		width:    80,
-		height:   24,
-		state:    opts.Session.State(),
+		session:      opts.Session,
+		nodes:        opts.Session.Nodes(),
+		config:       opts.ConfigPath,
+		listen:       opts.Listen,
+		port:         opts.Port,
+		coreName:     opts.CoreName,
+		allowLAN:     opts.AllowLAN,
+		keep:         opts.KeepOnExit,
+		warnings:     opts.Warnings,
+		width:        80,
+		height:       24,
+		state:        opts.Session.State(),
+		measurements: make(map[string]core.Measurement),
+		measuring:    make(map[string]bool),
 	}
 	m.applyFilter()
 	if len(opts.Warnings) > 0 {
@@ -132,6 +150,12 @@ type model struct {
 	failing       bool
 	busy          bool
 	quitting      bool
+
+	// measurements and measuring are keyed by node name, never by row
+	// position: the list can be filtered, and the index column prints the
+	// subscription index rather than the row the node happens to sit on.
+	measurements map[string]core.Measurement
+	measuring    map[string]bool
 
 	state    core.State
 	config   string
@@ -165,6 +189,13 @@ type stoppedMsg struct{ err error }
 type restartedMsg struct {
 	node string
 	err  error
+}
+
+// measuredMsg carries one node's fresh measurement back to the UI.
+type measuredMsg struct {
+	node   string
+	result core.Measurement
+	err    error
 }
 
 type quitMsg struct{ err error }
@@ -221,6 +252,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.failing = false
 			m.status = fmt.Sprintf("已重启: %s", msg.node)
 		}
+		return m, nil
+
+	case measuredMsg:
+		delete(m.measuring, msg.node)
+		if msg.err != nil {
+			m.fail("握手失败: " + msg.err.Error())
+			return m, nil
+		}
+		m.measurements[msg.node] = msg.result
+		m.showMeasurement(msg.result)
 		return m, nil
 
 	case quitMsg:
@@ -284,6 +325,8 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.toggle()
 	case "r":
 		return m.restart()
+	case "t":
+		return m.measure()
 	}
 	return m, nil
 }
@@ -399,6 +442,58 @@ func (m *model) restart() (tea.Model, tea.Cmd) {
 	return m, m.restartCmd(node)
 }
 
+// measure starts a handshake measurement for the highlighted node.
+//
+// It never sets busy: the measurement runs in the background, so moving the
+// cursor, searching and starting the core keep working while it is in flight.
+// It also never touches the core — the handshake is measured from this machine.
+func (m *model) measure() (tea.Model, tea.Cmd) {
+	if m.quitting {
+		return m, nil
+	}
+	node, ok := m.current()
+	if !ok {
+		m.status = "没有可测的节点"
+		return m, nil
+	}
+	m.measuring[node.Name] = true
+	m.status = "正在测握手 → " + node.Name
+	return m, m.measureCmd(node.Name)
+}
+
+// showMeasurement puts one node's handshake reading in the status line. The
+// node name is appended when the cursor has moved elsewhere meanwhile, so the
+// number is never attributed to the wrong row.
+func (m *model) showMeasurement(result core.Measurement) {
+	text := "握手 " + handshakeReading(result.Handshake)
+	if current, ok := m.current(); !ok || current.Name != result.Node {
+		text += " · " + result.Node
+	}
+	if result.Handshake.Verdict == core.VerdictFailed {
+		m.fail(text)
+		return
+	}
+	m.failing = false
+	m.status = text
+}
+
+// handshakeReading renders a handshake result as the words the status line uses.
+func handshakeReading(result core.HandshakeResult) string {
+	switch result.Verdict {
+	case core.VerdictMeasured:
+		return formatLatency(result.Latency)
+	case core.VerdictFailed:
+		if result.Err != nil {
+			return result.Err.Error()
+		}
+		return "连接失败"
+	case core.VerdictNotApplicable:
+		return "不适用（UDP 传输节点）"
+	default:
+		return "未测"
+	}
+}
+
 func (m *model) quit() (tea.Model, tea.Cmd) {
 	if m.quitting {
 		return m, nil
@@ -424,6 +519,14 @@ func (m *model) switchCmd(node string) tea.Cmd {
 	session := m.session
 	return func() tea.Msg {
 		return switchedMsg{node: node, err: session.Switch(node)}
+	}
+}
+
+func (m *model) measureCmd(node string) tea.Cmd {
+	session := m.session
+	return func() tea.Msg {
+		result, err := session.Measure(context.Background(), node)
+		return measuredMsg{node: node, result: result, err: err}
 	}
 }
 
@@ -519,7 +622,12 @@ func nodeMatches(node subscription.Node, needle string) bool {
 
 func (m *model) listHeight() int {
 	// header (3) + footer (2) + search line (1)
-	height := m.height - 6
+	reserved := 6
+	if m.showsHandshakeColumn() {
+		// The column header takes one of the rows the list can use.
+		reserved++
+	}
+	height := m.height - reserved
 	if height < 3 {
 		height = 3
 	}
@@ -583,6 +691,10 @@ func (m *model) renderList() string {
 	indexWidth := len(fmt.Sprintf("%d", len(m.nodes)))
 
 	var builder strings.Builder
+	if m.showsHandshakeColumn() {
+		builder.WriteString(m.renderColumnHeader())
+		builder.WriteString("\n")
+	}
 	for position := start; position < end; position++ {
 		node := m.nodes[m.visible[position]]
 		builder.WriteString(m.renderRow(node, m.visible[position], indexWidth, position == m.cursor, node.Name == activeName))
@@ -619,8 +731,8 @@ func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, i
 		typeWidth = 12
 	}
 
-	const gaps = 7 // gutter(2) + mark(2) + three single-space separators
-	nameWidth := m.width - (gaps + indexWidth + typeWidth + addrWidth)
+	const gaps = 8 // gutter(2) + mark(2) + four single-space separators
+	nameWidth := m.width - (gaps + indexWidth + typeWidth + addrWidth + handshakeWidth)
 	if nameWidth < 8 {
 		nameWidth = 8
 	}
@@ -628,8 +740,87 @@ func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, i
 	name := padRight(runewidth.Truncate(node.Name, nameWidth, "…"), nameWidth)
 	typeText := padRight(runewidth.Truncate(node.Type, typeWidth, "…"), typeWidth)
 	addrText := padLeft(runewidth.Truncate(address, addrWidth, "…"), addrWidth)
+	handshake := m.renderHandshakeCell(node)
 
-	return gutter + mark + index + " " + name + " " + dimStyle.Render(typeText) + " " + addrText
+	return gutter + mark + index + " " + name + " " + dimStyle.Render(typeText) + " " + addrText + " " + handshake
+}
+
+// renderHandshakeCell draws the 握手 column for one node: 未测 and 不适用 are
+// both "—" (an unmeasured node and a UDP 传输节点 are equally not-broken),
+// 进行中 is "…", success is the millisecond count, and failure is "✗".
+func (m *model) renderHandshakeCell(node subscription.Node) string {
+	if m.measuring[node.Name] {
+		return dimStyle.Render(padLeft("…", handshakeWidth))
+	}
+	result, ok := m.measurements[node.Name]
+	if !ok {
+		return dimStyle.Render(padLeft("—", handshakeWidth))
+	}
+	switch result.Handshake.Verdict {
+	case core.VerdictMeasured:
+		text := padLeft(formatLatency(result.Handshake.Latency), handshakeWidth)
+		return bandStyle(handshakeBand(result.Handshake.Latency)).Render(text)
+	case core.VerdictFailed:
+		return errStyle.Render(padLeft("✗", handshakeWidth))
+	default:
+		return dimStyle.Render(padLeft("—", handshakeWidth))
+	}
+}
+
+// renderColumnHeader labels the numeric columns above the rows. It is drawn
+// only while the column exists and is right-aligned, so it sits over the cells.
+func (m *model) renderColumnHeader() string {
+	return dimStyle.Render(padLeft("握手", m.width))
+}
+
+// showsHandshakeColumn reports whether the 握手 column is rendered. The column
+// is always present for now; the narrow-terminal layout decides later whether
+// it survives a small width.
+func (m *model) showsHandshakeColumn() bool {
+	return true
+}
+
+// latencyBand is how a latency reading is coloured.
+type latencyBand int
+
+const (
+	bandFast latencyBand = iota
+	bandWarn
+	bandSlow
+)
+
+// handshakeBand maps a handshake latency onto its colour band.
+func handshakeBand(latency time.Duration) latencyBand {
+	switch {
+	case latency < handshakeFast:
+		return bandFast
+	case latency < handshakeSlow:
+		return bandWarn
+	default:
+		return bandSlow
+	}
+}
+
+// bandStyle is the colour a band is drawn in.
+func bandStyle(band latencyBand) lipgloss.Style {
+	switch band {
+	case bandFast:
+		return goodStyle
+	case bandWarn:
+		return warnStyle
+	default:
+		return errStyle
+	}
+}
+
+// formatLatency renders a duration the way the list and the status line show it.
+func formatLatency(latency time.Duration) string {
+	ms := latency.Round(time.Millisecond).Milliseconds()
+	if ms < 1 {
+		// A sub-millisecond loopback handshake is still a real reading.
+		ms = 1
+	}
+	return fmt.Sprintf("%dms", ms)
 }
 
 func padRight(text string, width int) string {
@@ -658,7 +849,7 @@ func (m *model) renderStatus() string {
 }
 
 func (m *model) renderHelp() string {
-	keys := "↑↓/jk 移动  / 搜索  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
+	keys := "↑↓/jk 移动  / 搜索  t 握手  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
 	if m.keep {
 		keys += "（--keep 保留内核）"
 	}
