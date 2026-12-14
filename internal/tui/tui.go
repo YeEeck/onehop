@@ -1337,12 +1337,87 @@ func renderReadings(parts []reading, width int) string {
 	return builder.String()
 }
 
+// helpHint is one key hint on the bottom line. rank names the order they give
+// way in, highest first: the hints that matter least for getting out of a
+// screen go before the ones that matter most.
+type helpHint struct {
+	text string
+	rank int
+}
+
+// helpHints are the key hints in display order.
+//
+// Quitting is rank 0, so it is never dropped: a user who cannot see q has no way
+// off the alt screen. The --keep reminder is rank 90 because it only explains an
+// exit, and the exit hint survives without it.
+var helpHints = []helpHint{
+	{text: "↑↓/jk 移动", rank: 60},
+	{text: "/ 搜索", rank: 30},
+	{text: "o 排序", rank: 70},
+	{text: "t 测延迟", rank: 20},
+	{text: "T 测全部", rank: 50},
+	{text: "Enter 启动/切换", rank: 10},
+	{text: "s 停止/启动", rank: 40},
+	{text: "r 重启", rank: 80},
+	{text: "q 退出", rank: 0},
+}
+
+// helpSeparator sits between two hints.
+const helpSeparator = "  "
+
+// keepHint explains that --keep leaves the core behind; it is shown last and
+// dropped first.
+const keepHint = "--keep 保留内核"
+
+// renderHelp draws the key hints, dropping the highest-ranked ones until the
+// line fits. Narrow terminals therefore lose 重启 and 排序 before they lose the
+// hint that says how to quit.
 func (m *model) renderHelp() string {
-	keys := "↑↓/jk 移动  / 搜索  o 排序  t 测延迟  T 测全部  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
-	if m.keep {
-		keys += "（--keep 保留内核）"
+	width := m.width - 2
+	if width <= 0 {
+		return ""
 	}
-	return dimStyle.Render("  " + truncatePlain(keys, m.width-2))
+
+	hints := helpHints
+	if m.keep {
+		hints = append(append([]helpHint(nil), helpHints...), helpHint{text: keepHint, rank: 90})
+	}
+	shown := make([]bool, len(hints))
+	for index := range shown {
+		shown[index] = true
+	}
+
+	for {
+		line := joinHints(hints, shown)
+		if runewidth.StringWidth(line) <= width {
+			return dimStyle.Render("  " + line)
+		}
+		victim := -1
+		for index, hint := range hints {
+			if !shown[index] || hint.rank == 0 {
+				continue
+			}
+			if victim < 0 || hint.rank > hints[victim].rank {
+				victim = index
+			}
+		}
+		if victim < 0 {
+			// Only the hints that cannot be dropped are left.
+			return dimStyle.Render("  " + truncatePlain(line, width))
+		}
+		shown[victim] = false
+	}
+}
+
+// joinHints renders the shown hints in display order.
+func joinHints(hints []helpHint, shown []bool) string {
+	parts := make([]string, 0, len(hints))
+	for index, hint := range hints {
+		if shown[index] {
+			parts = append(parts, hint.text)
+		}
+	}
+	return strings.Join(parts, helpSeparator)
 }
 
 func (m *model) renderFarewell() string {

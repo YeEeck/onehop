@@ -889,3 +889,47 @@ func TestMeasureWithoutNodesExplainsItself(t *testing.T) {
 		t.Errorf("应当提示没有可测的节点:\n%s", view)
 	}
 }
+
+func TestHelpLineKeepsQuittingVisibleOnEveryWidth(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+
+	// Wide: every hint fits, including the ones that give way first.
+	m.width = 140
+	wide := stripANSI(m.renderHelp())
+	for _, want := range []string{"q 退出", "r 重启", "o 排序", "t 测延迟", "T 测全部"} {
+		if !strings.Contains(wide, want) {
+			t.Errorf("%d 列时应当包含 %q，实际 %q", m.width, want, wide)
+		}
+	}
+
+	// Narrow: the least useful hints are dropped first, quitting never is.
+	m.width = 80
+	narrow := stripANSI(m.renderHelp())
+	if !strings.Contains(narrow, "q 退出") {
+		t.Fatalf("%d 列时退出提示不应被裁掉，实际 %q", m.width, narrow)
+	}
+	if strings.Contains(narrow, "r 重启") {
+		t.Errorf("%d 列时应当先丢掉重启提示，实际 %q", m.width, narrow)
+	}
+	if runewidth.StringWidth(narrow) > m.width-2 {
+		t.Errorf("%d 列时提示超过一行: %d 格", m.width, runewidth.StringWidth(narrow))
+	}
+}
+
+func TestHelpLineDropsTheKeepReminderFirst(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, true)
+
+	m.width = 80
+	narrow := stripANSI(m.renderHelp())
+	if strings.Contains(narrow, "--keep") {
+		t.Errorf("%d 列时应当先丢掉 --keep 说明，实际 %q", m.width, narrow)
+	}
+	if !strings.Contains(narrow, "q 退出") {
+		t.Errorf("丢掉 --keep 说明不应连带丢掉退出提示，实际 %q", narrow)
+	}
+
+	m.width = 160
+	if wide := stripANSI(m.renderHelp()); !strings.Contains(wide, "--keep") {
+		t.Errorf("宽终端应当显示 --keep 说明，实际 %q", wide)
+	}
+}
