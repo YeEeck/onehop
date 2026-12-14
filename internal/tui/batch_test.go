@@ -422,7 +422,9 @@ func TestSweepKeepsTheListInteractive(t *testing.T) {
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Switching the selected node is not a measurement event: the batch carries on.
+	// Esc clears the search and leaves the cursor on SG-01, the node it followed
+	// through the filter. Switching the selected node is not a measurement event:
+	// the batch carries on.
 	m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	_, switchCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if switchCmd == nil {
@@ -431,8 +433,8 @@ func TestSweepKeepsTheListInteractive(t *testing.T) {
 	if _, ok := switchCmd().(switchedMsg); !ok {
 		t.Fatal("Enter 应当切换节点")
 	}
-	if len(session.switched) != 1 || session.switched[0] != "JP-01" {
-		t.Fatalf("应当切换到 JP-01，实际 %v", session.switched)
+	if len(session.switched) != 1 || session.switched[0] != "SG-01" {
+		t.Fatalf("应当切换到 SG-01，实际 %v", session.switched)
 	}
 	if m.run == nil || batchCtx.Err() != nil {
 		t.Fatal("切换节点不应打扰进行中的批量测试")

@@ -96,6 +96,19 @@ const (
 	relaySlow = 300 * time.Millisecond
 )
 
+const (
+	// twoColumnWidth is the narrowest terminal that shows both numeric columns.
+	// Below it the 握手 column is dropped and its cells go to the node names: the
+	// 经节点 number is the one that decides the choice, and a name squeezed to a
+	// few characters decides nothing.
+	twoColumnWidth = 100
+	// minNameWidth is the floor the node name keeps when the type, the address
+	// and the numeric columns have taken their share. The name is the only part
+	// of a row that says which node the row is about, so it is never squeezed
+	// past this to make room for a number.
+	minNameWidth = 10
+)
+
 // Run starts the TUI and blocks until the user quits.
 func Run(opts Options) (Outcome, error) {
 	if opts.Session == nil {
@@ -177,6 +190,11 @@ type model struct {
 	// a cancelled one cannot write over the batch that replaced it.
 	run *measureRun
 	gen int
+
+	// order is how the rows are arranged. It is not re-applied when a result
+	// arrives: the rows are rebuilt when the user presses o and when a batch
+	// ends, so the list cannot reshuffle itself under an in-flight … marker.
+	order sortOrder
 
 	state    core.State
 	config   string
@@ -376,6 +394,8 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.measureCursor()
 	case "T":
 		return m.measureVisible()
+	case "o":
+		return m.toggleOrder()
 	case "esc":
 		// Esc only means "stop measuring" when nothing else claims it: while
 		// searching it belongs to the search box, and with no batch running it is
@@ -634,6 +654,10 @@ func (m *model) cancelBatch() (tea.Model, tea.Cmd) {
 
 // cancelMeasure stops the batch in flight, if any, and forgets it. Whatever it
 // already reported stays on screen: the numbers were real when they were taken.
+//
+// A batch ending — finished or cancelled — is also the one moment besides o when
+// the rows are allowed to move: the numbers it produced are final, so the order
+// is rebuilt once, here, instead of between two results.
 func (m *model) cancelMeasure() {
 	if m.run == nil {
 		return
@@ -641,6 +665,7 @@ func (m *model) cancelMeasure() {
 	m.run.cancel()
 	m.run = nil
 	m.measuring = make(map[string]bool)
+	m.applyFilter()
 }
 
 // clearRelay forgets every 经节点 result, keeping the handshake numbers: a core
@@ -827,13 +852,48 @@ func (m *model) cursorClamp(value int) {
 	m.cursor = value
 }
 
-// applyFilter recomputes the visible index list from the query.
+// applyFilter recomputes the visible index list from the query, arranges it in
+// the current order and puts the cursor back on the node it was pointing at.
+//
+// Filtering and ordering are orthogonal and both live here: the query decides
+// which rows exist, the order decides where they sit, and either can change
+// without touching the other.
 func (m *model) applyFilter() {
+	// The name is the only stable identity a row has: the row list moves under
+	// the cursor, and the index column prints the subscription position rather
+	// than the row the node currently sits on.
+	name := m.cursorName()
+
 	m.visible = m.visible[:0]
 	needle := strings.ToLower(strings.TrimSpace(m.query))
 	for i, node := range m.nodes {
 		if needle == "" || nodeMatches(node, needle) {
 			m.visible = append(m.visible, i)
+		}
+	}
+	m.visible = orderIndices(m.nodes, m.visible, m.order, m.measurements)
+	m.focus(name)
+}
+
+// cursorName is the node the cursor points at, by name.
+func (m *model) cursorName() string {
+	node, ok := m.current()
+	if !ok {
+		return ""
+	}
+	return node.Name
+}
+
+// focus puts the cursor back on name when it is still visible, and clamps the
+// position otherwise. A reorder never loses the node the user was looking at; a
+// filter can hide it, and then the nearest row is the best that can be done.
+func (m *model) focus(name string) {
+	if name != "" {
+		for position, index := range m.visible {
+			if m.nodes[index].Name == name {
+				m.cursor = position
+				return
+			}
 		}
 	}
 	m.cursorClamp(m.cursor)
@@ -962,8 +1022,8 @@ func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, i
 
 	const gaps = 8 // gutter(2) + mark(2) + four single-space separators before the numbers
 	nameWidth := m.width - (gaps + indexWidth + typeWidth + addrWidth + m.numericWidth())
-	if nameWidth < 8 {
-		nameWidth = 8
+	if nameWidth < minNameWidth {
+		nameWidth = minNameWidth
 	}
 
 	name := padRight(runewidth.Truncate(node.Name, nameWidth, "…"), nameWidth)
@@ -1036,16 +1096,21 @@ func (m *model) renderColumnHeader() string {
 	return dimStyle.Render(padLeft(strings.Join(cells, " "), m.width))
 }
 
-// showsHandshakeColumn reports whether the 握手 column is rendered. The column
-// is always present for now; the narrow-terminal layout decides later whether
-// it survives a small width.
+// showsHandshakeColumn reports whether the 握手 column is rendered.
+//
+// It is the column the narrow layout gives up: the 经节点 number is the one that
+// decides between two nodes, and on a small terminal seven more cells of node
+// name are worth more than a second number. This method and its neighbour are
+// the only place the layout is decided — the row, the column header and the
+// width budget all ask these two questions instead of measuring the terminal
+// themselves.
 func (m *model) showsHandshakeColumn() bool {
-	return true
+	return m.width >= twoColumnWidth
 }
 
-// showsRelayColumn reports whether the 经节点 column is rendered. Like the
-// handshake column it is always present for now, so the row, the header and the
-// widths all ask one question that the narrow-terminal layout can answer later.
+// showsRelayColumn reports whether the 经节点 column is rendered. It is drawn at
+// every width: a list that shows no number at all says nothing about which node
+// to pick, which is the whole reason the numbers exist.
 func (m *model) showsRelayColumn() bool {
 	return true
 }
@@ -1183,7 +1248,7 @@ func (m *model) renderStatus() string {
 }
 
 func (m *model) renderHelp() string {
-	keys := "↑↓/jk 移动  / 搜索  t 测延迟  T 测全部  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
+	keys := "↑↓/jk 移动  / 搜索  o 排序  t 测延迟  T 测全部  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
 	if m.keep {
 		keys += "（--keep 保留内核）"
 	}
