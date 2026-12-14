@@ -9,7 +9,7 @@ onehop run  -c ./airport.yaml -p 7890
 
 设计上只做一件事：**把订阅里的节点平铺出来，让你选一个，然后只跑这一个节点。**
 
-订阅里的 `rules`、`proxy-groups`、`rule-providers`、`dns`、`listeners` 一律忽略。生成的运行配置里只有你选的节点、一个 `PROXY` 选择组，和唯一一条 `MATCH,PROXY`。
+订阅里的 `rules`、`proxy-groups`、`rule-providers`、`dns`、`listeners` 一律忽略。生成的运行配置里只有全部节点、一个 `PROXY` 选择组（你选的那个排第一），和唯一一条 `MATCH,PROXY`。节点全部写进配置是为了切换时不必重启内核，但真正在用的永远只有 `PROXY` 里选中的那一个。
 
 ---
 
