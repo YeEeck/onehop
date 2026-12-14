@@ -138,8 +138,10 @@ func TestMeasureHandshakeSucceedsWithoutRunningCore(t *testing.T) {
 	if result.Handshake.Verdict != VerdictMeasured {
 		t.Fatalf("本机监听器应当测得数字，实际 %v（%v）", result.Handshake.Verdict, result.Handshake.Err)
 	}
-	if result.Handshake.Latency <= 0 {
-		t.Fatalf("握手耗时应当是正数，实际 %v", result.Handshake.Latency)
+	// A loopback handshake can legitimately measure zero when the clock ticks
+	// coarser than the dial, so this is a range, not a positive number.
+	if result.Handshake.Latency < 0 || result.Handshake.Latency > probe.HandshakeTimeout {
+		t.Fatalf("握手耗时应当落在超时预算内，实际 %v", result.Handshake.Latency)
 	}
 }
 
@@ -346,7 +348,7 @@ func TestMeasureSkipsRelayWhenTheCoreIsStopped(t *testing.T) {
 	if len(core.calls) != 0 {
 		t.Fatalf("内核没在跑时不应调用后端，实际调用 %d 次", len(core.calls))
 	}
-	if result.Handshake.Verdict != VerdictMeasured || result.Handshake.Latency <= 0 {
+	if result.Handshake.Verdict != VerdictMeasured || result.Handshake.Latency < 0 {
 		t.Fatalf("握手不依赖内核，应当照常测得数字，实际 %#v", result.Handshake)
 	}
 	if session.Running() {

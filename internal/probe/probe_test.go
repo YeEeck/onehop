@@ -47,8 +47,10 @@ func TestHandshakeMeasuresLocalListener(t *testing.T) {
 	if err != nil {
 		t.Fatalf("本机监听器应当可以握手: %v", err)
 	}
-	if latency <= 0 {
-		t.Fatalf("握手耗时应当是正数，实际 %v", latency)
+	// A loopback handshake can legitimately measure zero when the clock ticks
+	// coarser than the dial, so this is a range, not a positive number.
+	if latency < 0 {
+		t.Fatalf("握手耗时不应是负数，实际 %v", latency)
 	}
 	if latency > HandshakeTimeout {
 		t.Fatalf("握手耗时不应超过超时值 %v，实际 %v", HandshakeTimeout, latency)
