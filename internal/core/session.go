@@ -1,0 +1,203 @@
+// Package core ties a backend to onehop's own state: which node is selected,
+// what is running, and what to clean up afterwards.
+//
+// The TUI never touches a backend directly. It asks a Session, which keeps the
+// "one instance at a time" rule in a single place.
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"onehop/internal/backend"
+	"onehop/internal/state"
+	"onehop/internal/subscription"
+)
+
+// Options configures a Session.
+type Options struct {
+	Backend backend.Backend
+	Spec    backend.Spec
+	// RuntimeConfigPath is deleted when the session stops, because it holds
+	// node credentials.
+	RuntimeConfigPath string
+}
+
+// Session owns at most one running backend instance.
+type Session struct {
+	backend backend.Backend
+	spec    backend.Spec
+	runtime string
+
+	mu       sync.Mutex
+	instance backend.Instance
+	selected string
+}
+
+// NewSession validates options and returns an idle session.
+func NewSession(opts Options) (*Session, error) {
+	if opts.Backend == nil {
+		return nil, errors.New("backend 为空")
+	}
+	if len(opts.Spec.Nodes) == 0 {
+		return nil, errors.New("没有可用节点")
+	}
+	if opts.RuntimeConfigPath == "" {
+		return nil, errors.New("运行配置路径为空")
+	}
+	return &Session{
+		backend:  opts.Backend,
+		spec:     opts.Spec,
+		runtime:  opts.RuntimeConfigPath,
+		selected: opts.Spec.Selected,
+	}, nil
+}
+
+// Nodes returns the flattened node list.
+func (s *Session) Nodes() []subscription.Node { return s.spec.Nodes }
+
+// Spec returns the backend spec in use.
+func (s *Session) Spec() backend.Spec { return s.spec }
+
+// Selected returns the node onehop believes is active.
+func (s *Session) Selected() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.selected
+}
+
+// Running reports whether a backend instance is up.
+func (s *Session) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.instance != nil
+}
+
+// State is a snapshot for rendering.
+type State struct {
+	Running   bool
+	Node      string
+	ProxyAddr string
+	PID       int
+	LogPath   string
+}
+
+// State snapshots the session for the UI.
+func (s *Session) State() State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := State{Running: s.instance != nil, Node: s.selected}
+	if s.instance == nil {
+		return out
+	}
+	out.ProxyAddr = s.instance.ProxyAddr()
+	if process, ok := s.instance.(backend.Process); ok {
+		out.PID = process.PID()
+		out.LogPath = process.LogPath()
+	}
+	return out
+}
+
+// Start brings the backend up on node. It is an error if something is already
+// running: callers that want to move use Switch or Restart.
+func (s *Session) Start(ctx context.Context, node string) error {
+	s.mu.Lock()
+	if s.instance != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("内核已在运行，请先停止")
+	}
+	if node == "" {
+		node = s.selected
+	}
+	if node == "" {
+		node = s.spec.Nodes[0].Name
+	}
+	spec := s.spec
+	spec.Selected = node
+	s.mu.Unlock()
+
+	// The control API is loopback-only and single-use per start, so its port
+	// and secret are minted fresh every time rather than reused across
+	// restarts (a stale port may have been taken in the meantime).
+	if spec.ControllerPort == 0 {
+		port, err := FreePort()
+		if err != nil {
+			return fmt.Errorf("无法分配 controller 端口: %w", err)
+		}
+		spec.ControllerPort = port
+	}
+	if spec.Secret == "" {
+		secret, err := RandomSecret()
+		if err != nil {
+			return err
+		}
+		spec.Secret = secret
+	}
+
+	instance, err := s.backend.Start(ctx, spec)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.instance = instance
+	s.selected = node
+	s.mu.Unlock()
+	return nil
+}
+
+// Switch moves the running core to another node through its control API; the
+// core is not restarted.
+func (s *Session) Switch(node string) error {
+	s.mu.Lock()
+	instance := s.instance
+	s.mu.Unlock()
+
+	if instance == nil {
+		return errors.New("内核未运行，无法切换")
+	}
+	if node == "" {
+		return errors.New("节点名为空")
+	}
+	if err := instance.Select(node); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.selected = node
+	s.mu.Unlock()
+	return nil
+}
+
+// Stop shuts the backend down and removes the credential-bearing runtime
+// config. It is safe to call when nothing is running.
+func (s *Session) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	instance := s.instance
+	s.instance = nil
+	s.mu.Unlock()
+
+	var err error
+	if instance != nil {
+		err = instance.Stop(ctx)
+	}
+	// The generated config embeds node passwords, so it never outlives the run.
+	if removeErr := state.RemoveFile(s.runtime); removeErr != nil && err == nil {
+		err = removeErr
+	}
+	return err
+}
+
+// Restart stops and starts, landing on node.
+func (s *Session) Restart(ctx context.Context, node string) error {
+	if err := s.Stop(ctx); err != nil {
+		return err
+	}
+	if node == "" {
+		node = s.Selected()
+	}
+	return s.Start(ctx, node)
+}

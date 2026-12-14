@@ -1,0 +1,14 @@
+# file 类型 provider 的内容：一份只有 proxies 的 YAML。
+proxies:
+  - name: "DE-01"
+    type: ss
+    server: 203.0.113.50
+    port: 8388
+    cipher: aes-256-gcm
+    password: "secret-de-01"
+  - name: "DE-02"
+    type: hysteria2
+    server: de02.example.com
+    port: 443
+    password: "secret-de-02"
+    sni: de02.example.com

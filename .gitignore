@@ -1,0 +1,15 @@
+# build output
+/dist/
+/bin/
+/onehop
+/onehop.exe
+
+# bundled cores fetched by scripts/fetch-core.*
+/internal/backend/mihomo/coreassets/*.gz
+
+# local runtime data
+/.onehop/
+
+# editor / OS
+.DS_Store
+*.swp

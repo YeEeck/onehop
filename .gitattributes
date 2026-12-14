@@ -1,0 +1,12 @@
+# Everything in this repo is LF, including in Windows checkouts.
+#
+# Without this, core.autocrlf=true rewrites scripts/fetch-core.sh to CRLF on
+# checkout and its shebang stops working on Linux. Shell scripts and Makefiles
+# are executed as bytes, so the line ending is load-bearing.
+* text=auto eol=lf
+
+# Binary-ish artefacts: never touch them.
+*.gz binary
+*.png binary
+*.jpg binary
+*.ico binary

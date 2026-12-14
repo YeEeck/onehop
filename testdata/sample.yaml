@@ -1,0 +1,102 @@
+# 示例订阅：包含所有需要被忽略的段落，用来验证 onehop 只留节点。
+mixed-port: 9999
+allow-lan: true
+mode: global
+log-level: debug
+
+proxies:
+  - name: "HK-01"
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: "secret-hk-01"
+    udp: true
+  - name: "JP-01"
+    type: vmess
+    server: 203.0.113.20
+    port: 443
+    uuid: "11111111-2222-3333-4444-555555555555"
+    alterId: 0
+    cipher: auto
+    tls: true
+  - name: "HK-01"
+    type: ss
+    server: 203.0.113.11
+    port: 8389
+    cipher: aes-128-gcm
+    password: "secret-hk-02"
+  - name: "broken-no-server"
+    type: ss
+    port: 8388
+  - name: "SG-01"
+    type: trojan
+    server: 203.0.113.30
+    port: 443
+    password: "secret-sg-01"
+    sni: sg.example.com
+
+proxy-providers:
+  sub-inline:
+    type: inline
+    override:
+      additional-prefix: "[机场] "
+      additional-suffix: " ✈"
+    payload:
+      - name: "US-01"
+        type: ss
+        server: 203.0.113.40
+        port: 8388
+        cipher: chacha20-ietf-poly1305
+        password: "secret-us-01"
+      - name: "US-02"
+        type: ss
+        server: 203.0.113.41
+        port: 8388
+        cipher: chacha20-ietf-poly1305
+        password: "secret-us-02"
+  sub-file:
+    type: file
+    path: ./provider-file.yaml
+    override:
+      additional-prefix: "[文件] "
+  sub-remote:
+    type: http
+    url: "https://example.invalid/api/sub?token=DO-NOT-LEAK"
+    path: ./cache/sub.yaml
+    interval: 3600
+
+proxy-groups:
+  - name: 订阅选择
+    type: select
+    proxies: ["HK-01", "JP-01"]
+  - name: 自动测速
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies: ["JP-01"]
+
+rule-providers:
+  reject-list:
+    type: http
+    behavior: domain
+    url: "https://example.invalid/rules/reject.yaml"
+    path: ./ruleset/reject.yaml
+    interval: 86400
+
+rules:
+  - DOMAIN-SUFFIX,google.com,订阅选择
+  - GEOIP,CN,DIRECT
+  - MATCH,自动测速
+
+dns:
+  enable: true
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+
+listeners:
+  - name: redir
+    type: redir
+    port: 7892
+    target: 198.18.0.1
