@@ -31,7 +31,10 @@ const (
 	// VerdictFailed means the attempt was made and failed.
 	VerdictFailed
 	// VerdictNotApplicable means the measurement says nothing about this node,
-	// so there is nothing to report either way.
+	// so there is nothing to report either way. Two cases reach it: a UDP
+	// 传输节点, which has no TCP handshake to time, and a 经节点延迟 that a batch
+	// skipped because the node's handshake had already failed. Neither is a
+	// failure and neither is drawn as one.
 	VerdictNotApplicable
 	// VerdictUnsupported means the running core cannot measure this metric at
 	// all: the backend does not offer the optional capability. No change of

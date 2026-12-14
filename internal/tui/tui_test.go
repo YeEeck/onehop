@@ -30,9 +30,12 @@ type fakeSession struct {
 	stopped   int
 	restarted []string
 
-	// measured records every node the UI asked to measure, in order.
-	measured   []string
-	measureErr error
+	// batches records every set of names the UI asked to measure, in order, and
+	// batchCtx is the context of the latest one, so a test can prove the UI
+	// cancelled it.
+	batches  [][]string
+	batchCtx context.Context
+
 	// results overrides what a measurement returns; a node without an entry
 	// is reported as a 12ms handshake and a 245ms 经节点延迟.
 	results map[string]core.Measurement
@@ -73,19 +76,33 @@ func (f *fakeSession) Restart(_ context.Context, node string) error {
 	return nil
 }
 
-func (f *fakeSession) Measure(_ context.Context, node string) (core.Measurement, error) {
-	f.measured = append(f.measured, node)
-	if f.measureErr != nil {
-		return core.Measurement{}, f.measureErr
+// MeasureMany hands back a channel already holding one result per name, closed.
+//
+// Filling it up front keeps the tests independent of timing: the UI reads the
+// same results in the same order on every run, and a test that wants to sit
+// between two results simply holds the message it was handed.
+func (f *fakeSession) MeasureMany(ctx context.Context, names []string) <-chan core.Measurement {
+	f.batches = append(f.batches, append([]string(nil), names...))
+	f.batchCtx = ctx
+
+	results := make(chan core.Measurement, len(names))
+	for _, name := range names {
+		results <- f.result(name)
 	}
-	if result, ok := f.results[node]; ok {
-		return result, nil
+	close(results)
+	return results
+}
+
+// result is what one node measures as.
+func (f *fakeSession) result(name string) core.Measurement {
+	if result, ok := f.results[name]; ok {
+		return result
 	}
 	return core.Measurement{
-		Node:      node,
+		Node:      name,
 		Handshake: core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 12 * time.Millisecond},
 		Relay:     core.RelayResult{Verdict: core.VerdictMeasured, Latency: 245 * time.Millisecond},
-	}, nil
+	}
 }
 
 func testNodes() []subscription.Node {
@@ -603,8 +620,8 @@ func TestRelayNeedsARunningCoreAndDoesNotStartOne(t *testing.T) {
 	if len(session.started) != 0 || session.running {
 		t.Error("测量不应启动内核")
 	}
-	if len(session.measured) != 1 {
-		t.Fatalf("应当只发起一次测量，实际 %d", len(session.measured))
+	if len(session.batches) != 1 || len(session.batches[0]) != 1 {
+		t.Fatalf("应当只测光标节点一次，实际 %v", session.batches)
 	}
 }
 
@@ -621,11 +638,11 @@ func TestTMeasuresOnlyTheCursorNode(t *testing.T) {
 		t.Fatal("测量不应把界面标记为忙碌")
 	}
 	msg := cmd()
-	if measured, ok := msg.(measuredMsg); !ok || measured.node != "JP-01" {
+	if measured, ok := msg.(measuredMsg); !ok || measured.result.Node != "JP-01" {
 		t.Fatalf("应当测 JP-01，实际 %#v", msg)
 	}
-	if len(session.measured) != 1 || session.measured[0] != "JP-01" {
-		t.Fatalf("只应测光标节点一次，实际 %v", session.measured)
+	if len(session.batches) != 1 || len(session.batches[0]) != 1 || session.batches[0][0] != "JP-01" {
+		t.Fatalf("只应测光标节点一次，实际 %v", session.batches)
 	}
 }
 
@@ -801,21 +818,6 @@ func TestRelayColourThresholds(t *testing.T) {
 	}
 	if got, want := bandStyle(relayBand(2*time.Second)).GetForeground(), errStyle.GetForeground(); got != want {
 		t.Errorf("慢档应当是红色 %v，实际 %v", want, got)
-	}
-}
-
-func TestMeasureFailureIsReportedAndLeavesNoReading(t *testing.T) {
-	session := &fakeSession{nodes: testNodes(), measureErr: errors.New("没有名为 HK-01 的节点")}
-	m := newTestModel(t, session, false)
-
-	pressMeasure(t, m)
-
-	if view := stripANSI(m.View()); !strings.Contains(view, "握手失败") {
-		t.Errorf("会话报错时状态栏应当说明握手失败:\n%s", view)
-	}
-	handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01"))
-	if handshake != "—" || relay != "—" {
-		t.Errorf("没有结果时不应凭空显示读数，实际 %q / %q", handshake, relay)
 	}
 }
 

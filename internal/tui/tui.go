@@ -30,7 +30,9 @@ type Session interface {
 	Switch(node string) error
 	Stop(ctx context.Context) error
 	Restart(ctx context.Context, node string) error
-	Measure(ctx context.Context, node string) (core.Measurement, error)
+	// MeasureMany starts a measurement batch and hands back the results as they
+	// become final. It returns at once; the caller streams from the channel.
+	MeasureMany(ctx context.Context, names []string) <-chan core.Measurement
 }
 
 // Options is everything the UI needs to draw itself and drive the session.
@@ -135,6 +137,7 @@ func newModel(opts Options) *model {
 		state:        opts.Session.State(),
 		measurements: make(map[string]core.Measurement),
 		measuring:    make(map[string]bool),
+		staleRelay:   make(map[string]bool),
 	}
 	m.applyFilter()
 	if len(opts.Warnings) > 0 {
@@ -166,6 +169,14 @@ type model struct {
 	// subscription index rather than the row the node happens to sit on.
 	measurements map[string]core.Measurement
 	measuring    map[string]bool
+	// staleRelay marks the nodes whose 经节点 number was produced by a core that
+	// has since stopped. The number stays on screen, dimmed: it is a fact about
+	// the core that measured it, not about the core that runs now.
+	staleRelay map[string]bool
+	// run is the measurement batch in flight, or nil. gen numbers the batches so
+	// a cancelled one cannot write over the batch that replaced it.
+	run *measureRun
+	gen int
 
 	state    core.State
 	config   string
@@ -201,11 +212,26 @@ type restartedMsg struct {
 	err  error
 }
 
-// measuredMsg carries one node's fresh measurement back to the UI.
+// measuredMsg carries one node's fresh measurement back to the UI. gen ties it
+// to the batch that produced it: a cancelled batch's last results must not write
+// over the batch that replaced it.
 type measuredMsg struct {
-	node   string
+	gen    int
 	result core.Measurement
-	err    error
+}
+
+// measureDoneMsg means a batch's channel is closed, so every node it was going
+// to measure has had its answer (or the batch was cancelled and stopped).
+type measureDoneMsg struct{ gen int }
+
+// measureRun is one measurement batch: the results still to come, the cancel
+// that stops it, and the bookkeeping the status line shows.
+type measureRun struct {
+	gen     int
+	total   int
+	done    int
+	results <-chan core.Measurement
+	cancel  context.CancelFunc
 }
 
 type quitMsg struct{ err error }
@@ -226,6 +252,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.fail(msg.err.Error())
 		} else {
+			// A new core has measured nothing through any node yet; the handshake
+			// numbers stay, because they never involved a core.
+			m.clearRelay()
 			m.failing = false
 			m.status = fmt.Sprintf("已启动: %s（%s）", msg.node, m.state.ProxyAddr)
 		}
@@ -245,10 +274,18 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case stoppedMsg:
 		m.busy = false
 		m.state = m.session.State()
+		// The core every 经节点 number came from is gone: stop asking it, and keep
+		// what it already said only as a memory that no longer holds.
+		m.cancelMeasure()
+		stale := m.markRelayStale()
 		if msg.err != nil {
 			m.fail(msg.err.Error())
+			return m, nil
+		}
+		m.failing = false
+		if stale > 0 {
+			m.status = "已停止 · 经节点结果已失效"
 		} else {
-			m.failing = false
 			m.status = "已停止"
 		}
 		return m, nil
@@ -256,23 +293,23 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case restartedMsg:
 		m.busy = false
 		m.state = m.session.State()
+		// A restart replaces the core, so a batch aimed at the old one is
+		// measuring something that no longer exists.
+		m.cancelMeasure()
 		if msg.err != nil {
 			m.fail("重启失败: " + msg.err.Error())
 		} else {
+			m.clearRelay()
 			m.failing = false
 			m.status = fmt.Sprintf("已重启: %s", msg.node)
 		}
 		return m, nil
 
 	case measuredMsg:
-		delete(m.measuring, msg.node)
-		if msg.err != nil {
-			m.fail("握手失败: " + msg.err.Error())
-			return m, nil
-		}
-		m.measurements[msg.node] = msg.result
-		m.showMeasurement(msg.result)
-		return m, nil
+		return m.handleMeasured(msg)
+
+	case measureDoneMsg:
+		return m.handleMeasureDone(msg)
 
 	case quitMsg:
 		if msg.err != nil {
@@ -336,7 +373,14 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "r":
 		return m.restart()
 	case "t":
-		return m.measure()
+		return m.measureCursor()
+	case "T":
+		return m.measureVisible()
+	case "esc":
+		// Esc only means "stop measuring" when nothing else claims it: while
+		// searching it belongs to the search box, and with no batch running it is
+		// still the no-op it has always been.
+		return m.cancelBatch()
 	}
 	return m, nil
 }
@@ -452,14 +496,9 @@ func (m *model) restart() (tea.Model, tea.Cmd) {
 	return m, m.restartCmd(node)
 }
 
-// measure measures the highlighted node: its handshake, and — when a core is
-// running — its 经节点延迟.
-//
-// It never sets busy: the measurement runs in the background, so moving the
-// cursor, searching and starting the core keep working while it is in flight.
-// It also never touches the core's lifecycle: a stopped core stays stopped, and
-// the relay half then comes back as "needs a core" rather than as a failure.
-func (m *model) measure() (tea.Model, tea.Cmd) {
+// measureCursor measures the highlighted node: its handshake, and — when a core
+// is running — its 经节点延迟.
+func (m *model) measureCursor() (tea.Model, tea.Cmd) {
 	if m.quitting {
 		return m, nil
 	}
@@ -468,9 +507,165 @@ func (m *model) measure() (tea.Model, tea.Cmd) {
 		m.status = "没有可测的节点"
 		return m, nil
 	}
-	m.measuring[node.Name] = true
-	m.status = "正在测延迟 → " + node.Name
-	return m, m.measureCmd(node.Name)
+	return m, m.beginMeasure([]string{node.Name})
+}
+
+// measureVisible measures every node the current search shows — the visible
+// set, not the whole subscription, so a filter is also a way to sweep less.
+func (m *model) measureVisible() (tea.Model, tea.Cmd) {
+	if m.quitting {
+		return m, nil
+	}
+	names := make([]string, 0, len(m.visible))
+	for _, index := range m.visible {
+		names = append(names, m.nodes[index].Name)
+	}
+	if len(names) == 0 {
+		m.status = "没有可测的节点"
+		return m, nil
+	}
+	return m, m.beginMeasure(names)
+}
+
+// beginMeasure starts a batch, replacing whatever was measuring.
+//
+// It never sets busy: the batch runs behind a channel, so moving the cursor,
+// searching, switching and stopping all keep working while it is in flight. It
+// also never touches the core's lifecycle: a stopped core stays stopped, and the
+// relay half then comes back as "needs a core" rather than as a failure.
+//
+// Pressing a measure key while something is measuring cancels and restarts, not
+// because the user is impatient but because a second press means "again": two
+// batches over the same nodes would only race each other.
+func (m *model) beginMeasure(names []string) tea.Cmd {
+	m.cancelMeasure()
+	m.gen++
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m.measuring = make(map[string]bool, len(names))
+	for _, name := range names {
+		m.measuring[name] = true
+	}
+	m.run = &measureRun{
+		gen:     m.gen,
+		total:   len(names),
+		results: m.session.MeasureMany(ctx, names),
+		cancel:  cancel,
+	}
+
+	m.failing = false
+	if m.run.total == 1 {
+		m.status = "正在测延迟 → " + names[0]
+	} else {
+		m.status = m.progress()
+	}
+	return m.nextResultCmd()
+}
+
+// nextResultCmd reads one result out of the batch. A Bubble Tea command returns
+// exactly one message, so the update loop arms this again after every result and
+// the channel's close becomes measureDoneMsg.
+func (m *model) nextResultCmd() tea.Cmd {
+	run := m.run
+	return func() tea.Msg {
+		result, ok := <-run.results
+		if !ok {
+			return measureDoneMsg{gen: run.gen}
+		}
+		return measuredMsg{gen: run.gen, result: result}
+	}
+}
+
+// progress is what the status line says while a multi-node batch runs.
+func (m *model) progress() string {
+	return fmt.Sprintf("正在测试 %d/%d", m.run.done, m.run.total)
+}
+
+// handleMeasured files one arriving result. A result from a batch that was
+// cancelled or replaced is dropped: the newer batch is the one the user is
+// watching, and its numbers must not be overwritten by the older batch's stragglers.
+func (m *model) handleMeasured(msg measuredMsg) (tea.Model, tea.Cmd) {
+	if m.run == nil || msg.gen != m.run.gen {
+		return m, nil
+	}
+	delete(m.measuring, msg.result.Node)
+	delete(m.staleRelay, msg.result.Node)
+	m.measurements[msg.result.Node] = msg.result
+	m.run.done++
+
+	if m.run.total == 1 {
+		// A one-node batch is the single measurement: the status line carries both
+		// readings, exactly as it did before batches existed.
+		m.showMeasurement(msg.result)
+	} else {
+		m.status = m.progress()
+	}
+	return m, m.nextResultCmd()
+}
+
+// handleMeasureDone closes out a batch whose channel is finished.
+func (m *model) handleMeasureDone(msg measureDoneMsg) (tea.Model, tea.Cmd) {
+	if m.run == nil || msg.gen != m.run.gen {
+		return m, nil
+	}
+	done, total := m.run.done, m.run.total
+	m.cancelMeasure()
+
+	// A one-node batch is the single measurement, and its reading is already the
+	// status line; a "完成" line would only throw that reading away.
+	if total > 1 {
+		m.failing = false
+		m.status = fmt.Sprintf("测试完成 %d/%d", done, total)
+	}
+	return m, nil
+}
+
+// cancelBatch stops a running batch and says how far it got.
+func (m *model) cancelBatch() (tea.Model, tea.Cmd) {
+	if m.run == nil {
+		return m, nil
+	}
+	done, total := m.run.done, m.run.total
+	m.cancelMeasure()
+	m.failing = false
+	m.status = fmt.Sprintf("已取消测试（已测 %d/%d）", done, total)
+	return m, nil
+}
+
+// cancelMeasure stops the batch in flight, if any, and forgets it. Whatever it
+// already reported stays on screen: the numbers were real when they were taken.
+func (m *model) cancelMeasure() {
+	if m.run == nil {
+		return
+	}
+	m.run.cancel()
+	m.run = nil
+	m.measuring = make(map[string]bool)
+}
+
+// clearRelay forgets every 经节点 result, keeping the handshake numbers: a core
+// that has just (re)started has measured nothing through any node, and a number
+// from the previous core would be read as this one's.
+func (m *model) clearRelay() {
+	for name, result := range m.measurements {
+		result.Relay = core.RelayResult{}
+		m.measurements[name] = result
+	}
+	m.staleRelay = make(map[string]bool)
+}
+
+// markRelayStale flags the 经节点 results that the core which just stopped
+// produced, and reports how many it flagged.
+func (m *model) markRelayStale() int {
+	stale := 0
+	for name, result := range m.measurements {
+		switch result.Relay.Verdict {
+		case core.VerdictMeasured, core.VerdictFailed:
+			m.staleRelay[name] = true
+			stale++
+		}
+	}
+	return stale
 }
 
 // showMeasurement puts one node's readings in the status line, both values
@@ -536,6 +731,10 @@ func (m *model) quit() (tea.Model, tea.Cmd) {
 	if m.quitting {
 		return m, nil
 	}
+	// Nothing may outlive the screen: a batch still in flight would otherwise keep
+	// talking to a core that is about to be stopped, and quitting never waits for
+	// a measurement to finish.
+	m.cancelMeasure()
 	if m.session.Running() && !m.keep {
 		m.busy = true
 		m.quitting = true
@@ -557,14 +756,6 @@ func (m *model) switchCmd(node string) tea.Cmd {
 	session := m.session
 	return func() tea.Msg {
 		return switchedMsg{node: node, err: session.Switch(node)}
-	}
-}
-
-func (m *model) measureCmd(node string) tea.Cmd {
-	session := m.session
-	return func() tea.Msg {
-		result, err := session.Measure(context.Background(), node)
-		return measuredMsg{node: node, result: result, err: err}
 	}
 }
 
@@ -873,16 +1064,39 @@ func (m *model) renderRelayCell(node subscription.Node) string {
 	if !ok {
 		return dimStyle.Render(padLeft("—", relayWidth))
 	}
-	switch result.Relay.Verdict {
+	style := relayCellStyle(m.staleRelay[node.Name], result.Relay)
+	return style.Render(relayCellText(result.Relay))
+}
+
+// relayCellText is the characters one 经节点 result puts in its column.
+func relayCellText(result core.RelayResult) string {
+	switch result.Verdict {
 	case core.VerdictMeasured:
-		text := padLeft(formatLatency(result.Relay.Latency), relayWidth)
-		return bandStyle(relayBand(result.Relay.Latency)).Render(text)
+		return padLeft(formatLatency(result.Latency), relayWidth)
 	case core.VerdictFailed:
-		return errStyle.Render(padLeft("✗", relayWidth))
+		return padLeft("✗", relayWidth)
 	case core.VerdictUnsupported:
-		return dimStyle.Render(padLeft("不支持", relayWidth))
+		return padLeft("不支持", relayWidth)
 	default:
-		return dimStyle.Render(padLeft("—", relayWidth))
+		return padLeft("—", relayWidth)
+	}
+}
+
+// relayCellStyle is the style a 经节点 cell is drawn in.
+//
+// 失效 wins over everything: a number produced by a core that has stopped keeps
+// its digits but loses its colour and its alarm, because it no longer describes
+// the core that runs now.
+func relayCellStyle(stale bool, result core.RelayResult) lipgloss.Style {
+	switch {
+	case stale:
+		return dimStyle
+	case result.Verdict == core.VerdictMeasured:
+		return bandStyle(relayBand(result.Latency))
+	case result.Verdict == core.VerdictFailed:
+		return errStyle
+	default:
+		return dimStyle
 	}
 }
 
@@ -969,7 +1183,7 @@ func (m *model) renderStatus() string {
 }
 
 func (m *model) renderHelp() string {
-	keys := "↑↓/jk 移动  / 搜索  t 测延迟  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
+	keys := "↑↓/jk 移动  / 搜索  t 测延迟  T 测全部  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
 	if m.keep {
 		keys += "（--keep 保留内核）"
 	}
