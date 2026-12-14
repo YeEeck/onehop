@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"onehop/internal/backend"
 	"onehop/internal/state"
@@ -23,6 +24,12 @@ type Options struct {
 	// RuntimeConfigPath is deleted when the session stops, because it holds
 	// node credentials.
 	RuntimeConfigPath string
+	// RelayTarget is the 测试目标: the URL the core requests through a node when
+	// measuring 经节点延迟. Empty means DefaultRelayTarget.
+	RelayTarget string
+	// RelayTimeout bounds one 经节点延迟 measurement. Zero or negative means
+	// DefaultRelayTimeout.
+	RelayTimeout time.Duration
 }
 
 // Session owns at most one running backend instance.
@@ -30,6 +37,10 @@ type Session struct {
 	backend backend.Backend
 	spec    backend.Spec
 	runtime string
+	// relayTarget and relayTimeout are resolved once, here, so neither the CLI
+	// nor the UI can forget a default and measure something else.
+	relayTarget  string
+	relayTimeout time.Duration
 
 	mu       sync.Mutex
 	instance backend.Instance
@@ -47,11 +58,19 @@ func NewSession(opts Options) (*Session, error) {
 	if opts.RuntimeConfigPath == "" {
 		return nil, errors.New("运行配置路径为空")
 	}
+	if opts.RelayTarget == "" {
+		opts.RelayTarget = DefaultRelayTarget
+	}
+	if opts.RelayTimeout <= 0 {
+		opts.RelayTimeout = DefaultRelayTimeout
+	}
 	return &Session{
-		backend:  opts.Backend,
-		spec:     opts.Spec,
-		runtime:  opts.RuntimeConfigPath,
-		selected: opts.Spec.Selected,
+		backend:      opts.Backend,
+		spec:         opts.Spec,
+		runtime:      opts.RuntimeConfigPath,
+		relayTarget:  opts.RelayTarget,
+		relayTimeout: opts.RelayTimeout,
+		selected:     opts.Spec.Selected,
 	}, nil
 }
 

@@ -174,6 +174,14 @@ func (i *instance) Select(node string) error {
 	return i.controller.selectNode(context.Background(), i.group, node)
 }
 
+// MeasureRelay sends one request from the core through node to target and
+// reports how long it took, implementing backend.Relay. It neither switches the
+// selected node nor restarts the core: the running core has every node
+// registered, so any of them can be measured as it is.
+func (i *instance) MeasureRelay(ctx context.Context, node, target string, timeout time.Duration) (time.Duration, error) {
+	return i.controller.measureDelay(ctx, node, target, timeout)
+}
+
 // Exited reports whether the core process has ended.
 func (i *instance) Exited() bool {
 	select {

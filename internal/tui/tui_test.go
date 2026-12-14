@@ -34,7 +34,7 @@ type fakeSession struct {
 	measured   []string
 	measureErr error
 	// results overrides what a measurement returns; a node without an entry
-	// is reported as a 12ms handshake.
+	// is reported as a 12ms handshake and a 245ms 经节点延迟.
 	results map[string]core.Measurement
 }
 
@@ -84,6 +84,7 @@ func (f *fakeSession) Measure(_ context.Context, node string) (core.Measurement,
 	return core.Measurement{
 		Node:      node,
 		Handshake: core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 12 * time.Millisecond},
+		Relay:     core.RelayResult{Verdict: core.VerdictMeasured, Latency: 245 * time.Millisecond},
 	}, nil
 }
 
@@ -399,6 +400,34 @@ func rowLine(t *testing.T, view, name string) string {
 	return ""
 }
 
+// tailCells returns the last n display cells of a rendered line.
+func tailCells(line string, n int) string {
+	runes := []rune(line)
+	width := 0
+	for index := len(runes) - 1; index >= 0; index-- {
+		width += runewidth.RuneWidth(runes[index])
+		if width >= n {
+			return string(runes[index:])
+		}
+	}
+	return line
+}
+
+// numericCells splits the two numeric columns off the end of a rendered row.
+//
+// Every character these cells can hold is one display cell wide, so the 握手
+// column is exactly handshakeWidth runes of the row's tail.
+func numericCells(t *testing.T, row string) (handshake, relay string) {
+	t.Helper()
+	tail := tailCells(row, handshakeWidth+1+relayWidth)
+	if width := runewidth.StringWidth(tail); width != handshakeWidth+1+relayWidth {
+		t.Fatalf("行太短，放不下两列数字（%d 格）: %q", width, row)
+	}
+	handshake = strings.TrimSpace(string([]rune(tail)[:handshakeWidth]))
+	relay = strings.TrimSpace(tailCells(tail, relayWidth))
+	return handshake, relay
+}
+
 // pressMeasure presses t, runs the command it returns and feeds the result back
 // in, which is what the Bubble Tea runtime does.
 func pressMeasure(t *testing.T, m *model) core.Measurement {
@@ -419,8 +448,12 @@ func pressMeasure(t *testing.T, m *model) core.Measurement {
 func TestHandshakeColumnShowsEveryState(t *testing.T) {
 	t.Run("未测", func(t *testing.T) {
 		m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
-		if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "—") {
-			t.Errorf("未测时握手列应当是 —，实际 %q", row)
+		handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01"))
+		if handshake != "—" {
+			t.Errorf("未测时握手列应当是 —，实际 %q", handshake)
+		}
+		if relay != "—" {
+			t.Errorf("没测过时经节点列也应当是 —，实际 %q", relay)
 		}
 	})
 
@@ -430,8 +463,9 @@ func TestHandshakeColumnShowsEveryState(t *testing.T) {
 		if cmd == nil {
 			t.Fatal("t 应当返回一个测量命令")
 		}
-		if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "…") {
-			t.Errorf("测量中握手列应当是 …，实际 %q", row)
+		handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01"))
+		if handshake != "…" || relay != "…" {
+			t.Errorf("测量中两列都应当是 …，实际 %q / %q", handshake, relay)
 		}
 	})
 
@@ -455,10 +489,16 @@ func TestHandshakeColumnShowsEveryState(t *testing.T) {
 			m := newTestModel(t, session, false)
 			pressMeasure(t, m)
 
-			row := rowLine(t, m.View(), "HK-01")
-			if !strings.HasSuffix(row, tc.wantCell) {
-				t.Errorf("握手列应当是 %q，实际 %q", tc.wantCell, row)
+			handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01"))
+			if handshake != tc.wantCell {
+				t.Errorf("握手列应当是 %q，实际 %q", tc.wantCell, handshake)
 			}
+			// The two columns are independent: a handshake reading says nothing
+			// about the relay, which this result does not carry at all.
+			if relay != "—" {
+				t.Errorf("没有经节点结果时该列应当是 —，实际 %q", relay)
+			}
+			row := rowLine(t, m.View(), "HK-01")
 			if tc.result.Verdict == core.VerdictNotApplicable && strings.Contains(row, "✗") {
 				t.Errorf("UDP 传输节点不应出现 ✗，实际 %q", row)
 			}
@@ -466,6 +506,105 @@ func TestHandshakeColumnShowsEveryState(t *testing.T) {
 				t.Errorf("状态栏应当包含 %q，实际:\n%s", tc.wantStatus, view)
 			}
 		})
+	}
+}
+
+func TestRelayColumnShowsEveryState(t *testing.T) {
+	t.Run("进行中", func(t *testing.T) {
+		m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+		if cmd == nil {
+			t.Fatal("t 应当返回一个测量命令")
+		}
+		if _, relay := numericCells(t, rowLine(t, m.View(), "HK-01")); relay != "…" {
+			t.Errorf("测量中经节点列应当是 …，实际 %q", relay)
+		}
+	})
+
+	cases := []struct {
+		name       string
+		result     core.RelayResult
+		wantCell   string
+		wantStatus string
+	}{
+		{"成功", core.RelayResult{Verdict: core.VerdictMeasured, Latency: 245 * time.Millisecond}, "245ms", "经节点 245ms"},
+		{"失败", core.RelayResult{Verdict: core.VerdictFailed, Err: errors.New("超时")}, "✗", "经节点失败: 超时"},
+		{"不支持", core.RelayResult{Verdict: core.VerdictUnsupported}, "不支持", "经节点 不支持"},
+		{"需要内核", core.RelayResult{Verdict: core.VerdictNeedsCore}, "—", "经节点 需要先启动内核"},
+		{"不适用", core.RelayResult{Verdict: core.VerdictNotApplicable}, "—", "经节点 不适用"},
+		{"未测", core.RelayResult{}, "—", "经节点 未测"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &fakeSession{nodes: testNodes(), results: map[string]core.Measurement{
+				"HK-01": {
+					Node:      "HK-01",
+					Handshake: core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 12 * time.Millisecond},
+					Relay:     tc.result,
+				},
+			}}
+			m := newTestModel(t, session, false)
+			pressMeasure(t, m)
+
+			row := rowLine(t, m.View(), "HK-01")
+			handshake, relay := numericCells(t, row)
+			if handshake != "12ms" {
+				t.Errorf("经节点的结果不应影响握手列，实际 %q", handshake)
+			}
+			if relay != tc.wantCell {
+				t.Errorf("经节点列应当是 %q，实际 %q", tc.wantCell, relay)
+			}
+			if tc.result.Verdict != core.VerdictFailed && strings.Contains(row, "✗") {
+				t.Errorf("没有失败时不应出现 ✗，实际 %q", row)
+			}
+			view := stripANSI(m.View())
+			if !strings.Contains(view, "握手 12ms") {
+				t.Errorf("状态栏应当照旧给出握手值:\n%s", view)
+			}
+			if !strings.Contains(view, tc.wantStatus) {
+				t.Errorf("状态栏应当包含 %q，实际:\n%s", tc.wantStatus, view)
+			}
+		})
+	}
+}
+
+func TestStatusLineCarriesBothReadings(t *testing.T) {
+	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
+	pressMeasure(t, m)
+
+	if view := stripANSI(m.View()); !strings.Contains(view, "握手 12ms · 经节点 245ms") {
+		t.Errorf("状态栏应当对光标节点同时给出两个值，实际:\n%s", view)
+	}
+}
+
+func TestRelayNeedsARunningCoreAndDoesNotStartOne(t *testing.T) {
+	session := &fakeSession{nodes: testNodes(), results: map[string]core.Measurement{
+		"HK-01": {
+			Node:      "HK-01",
+			Handshake: core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 12 * time.Millisecond},
+			Relay:     core.RelayResult{Verdict: core.VerdictNeedsCore},
+		},
+	}}
+	m := newTestModel(t, session, false)
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if cmd == nil {
+		t.Fatal("t 应当返回一个测量命令")
+	}
+	m.Update(cmd())
+
+	if _, relay := numericCells(t, rowLine(t, m.View(), "HK-01")); relay != "—" {
+		t.Errorf("内核没在跑时经节点列应当是 —，实际 %q", relay)
+	}
+	view := stripANSI(m.View())
+	if !strings.Contains(view, "需要先启动内核") {
+		t.Errorf("内核没在跑时应当提示经节点需要内核:\n%s", view)
+	}
+	if len(session.started) != 0 || session.running {
+		t.Error("测量不应启动内核")
+	}
+	if len(session.measured) != 1 {
+		t.Fatalf("应当只发起一次测量，实际 %d", len(session.measured))
 	}
 }
 
@@ -536,55 +675,67 @@ func TestHandshakeResultsFollowTheNodeNameWhenFiltered(t *testing.T) {
 
 	// Measure HK-01, the first row.
 	pressMeasure(t, m)
-	if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "12ms") {
-		t.Fatalf("HK-01 应当显示 12ms，实际 %q", row)
+	if handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01")); handshake != "12ms" || relay != "245ms" {
+		t.Fatalf("HK-01 应当显示 12ms / 245ms，实际 %q / %q", handshake, relay)
 	}
 
-	// Filter it away: the remaining row must not inherit its reading.
+	// Filter it away: the remaining row must not inherit its readings.
 	m.query = "jp"
 	m.applyFilter()
 	if view := stripANSI(m.View()); strings.Contains(view, "HK-01") {
 		t.Fatalf("过滤后不应再出现 HK-01:\n%s", view)
 	}
-	if row := rowLine(t, m.View(), "JP-01"); !strings.HasSuffix(row, "—") {
-		t.Errorf("JP-01 与 HK-01 无关，应当仍未测，实际 %q", row)
+	if handshake, relay := numericCells(t, rowLine(t, m.View(), "JP-01")); handshake != "—" || relay != "—" {
+		t.Errorf("JP-01 与 HK-01 无关，应当仍未测，实际 %q / %q", handshake, relay)
 	}
 
-	// Clearing the filter brings the earlier reading back.
+	// Clearing the filter brings the earlier readings back.
 	m.query = ""
 	m.applyFilter()
-	if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "12ms") {
-		t.Errorf("清除过滤后 HK-01 仍应是 12ms，实际 %q", row)
+	if handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01")); handshake != "12ms" || relay != "245ms" {
+		t.Errorf("清除过滤后 HK-01 仍应是 12ms / 245ms，实际 %q / %q", handshake, relay)
 	}
 }
 
-func TestHandshakeColumnHeaderSitsAboveTheCells(t *testing.T) {
+func TestColumnHeadersSitAboveTheirCells(t *testing.T) {
 	m := newTestModel(t, &fakeSession{nodes: testNodes()}, false)
 	view := stripANSI(m.View())
 
-	header, row := -1, -1
+	headerIndex, rowIndex := -1, -1
+	header := ""
 	for index, line := range strings.Split(view, "\n") {
-		if strings.TrimSpace(line) == "握手" {
-			header = index
+		if headerIndex < 0 && strings.Contains(line, "握手") && strings.Contains(line, "经节点") {
+			headerIndex, header = index, line
 			if width := runewidth.StringWidth(line); width != m.width {
 				t.Errorf("列标题应当右对齐到第 %d 列，实际宽度 %d", m.width, width)
 			}
 		}
-		if row < 0 && strings.Contains(line, "HK-01") {
-			row = index
+		if rowIndex < 0 && strings.Contains(line, "HK-01") {
+			rowIndex = index
 		}
 	}
-	if header < 0 {
-		t.Fatalf("列表里应当有 握手 列标题:\n%s", view)
+	if headerIndex < 0 {
+		t.Fatalf("列表里应当同时有 握手 与 经节点 列标题:\n%s", view)
 	}
-	if row < 0 {
+	if rowIndex < 0 {
 		t.Fatalf("列表里应当有 HK-01 这一行:\n%s", view)
 	}
-	if header > row {
-		t.Errorf("列标题应当在节点行之上（标题第 %d 行，节点第 %d 行）", header, row)
+	if headerIndex > rowIndex {
+		t.Errorf("列标题应当在节点行之上（标题第 %d 行，节点第 %d 行）", headerIndex, rowIndex)
 	}
-	if !strings.Contains(view, "t 握手") {
-		t.Error("帮助行应当提到 t")
+
+	// Each label is right-aligned inside its own column, so each ends where its
+	// cells end: the relay label at the last column, the handshake label one
+	// separator and one relay column earlier.
+	if !strings.HasSuffix(header, "经节点") {
+		t.Errorf("经节点 标题应当右对齐到最后一列，实际 %q", header)
+	}
+	handshakeEnd := runewidth.StringWidth(header[:strings.Index(header, "握手")]) + runewidth.StringWidth("握手")
+	if want := m.width - 1 - relayWidth; handshakeEnd != want {
+		t.Errorf("握手 标题应当截止在第 %d 列（握手列的右边缘），实际第 %d 列", want, handshakeEnd)
+	}
+	if !strings.Contains(view, "t 测延迟") {
+		t.Error("帮助行应当说明 t 会测延迟")
 	}
 }
 
@@ -623,6 +774,36 @@ func TestHandshakeColourThresholds(t *testing.T) {
 	}
 }
 
+func TestRelayColourThresholds(t *testing.T) {
+	cases := []struct {
+		latency time.Duration
+		want    latencyBand
+	}{
+		{0, bandFast},
+		{99 * time.Millisecond, bandFast},
+		{100 * time.Millisecond, bandWarn},
+		{299 * time.Millisecond, bandWarn},
+		{300 * time.Millisecond, bandSlow},
+		{65535 * time.Millisecond, bandSlow},
+	}
+	for _, tc := range cases {
+		if got := relayBand(tc.latency); got != tc.want {
+			t.Errorf("%v 应当属于 %v 档，实际 %v", tc.latency, tc.want, got)
+		}
+	}
+
+	// Both metrics share the palette: green, yellow, red.
+	if got, want := bandStyle(relayBand(50*time.Millisecond)).GetForeground(), goodStyle.GetForeground(); got != want {
+		t.Errorf("快档应当是绿色 %v，实际 %v", want, got)
+	}
+	if got, want := bandStyle(relayBand(200*time.Millisecond)).GetForeground(), lipgloss.Color("214"); got != want {
+		t.Errorf("中档应当是黄色 %v，实际 %v", want, got)
+	}
+	if got, want := bandStyle(relayBand(2*time.Second)).GetForeground(), errStyle.GetForeground(); got != want {
+		t.Errorf("慢档应当是红色 %v，实际 %v", want, got)
+	}
+}
+
 func TestMeasureFailureIsReportedAndLeavesNoReading(t *testing.T) {
 	session := &fakeSession{nodes: testNodes(), measureErr: errors.New("没有名为 HK-01 的节点")}
 	m := newTestModel(t, session, false)
@@ -632,8 +813,9 @@ func TestMeasureFailureIsReportedAndLeavesNoReading(t *testing.T) {
 	if view := stripANSI(m.View()); !strings.Contains(view, "握手失败") {
 		t.Errorf("会话报错时状态栏应当说明握手失败:\n%s", view)
 	}
-	if row := rowLine(t, m.View(), "HK-01"); !strings.HasSuffix(row, "—") {
-		t.Errorf("没有结果时不应凭空显示读数，实际 %q", row)
+	handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01"))
+	if handshake != "—" || relay != "—" {
+		t.Errorf("没有结果时不应凭空显示读数，实际 %q / %q", handshake, relay)
 	}
 }
 

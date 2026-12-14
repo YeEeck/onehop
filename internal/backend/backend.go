@@ -8,6 +8,7 @@ package backend
 
 import (
 	"context"
+	"time"
 
 	"onehop/internal/subscription"
 )
@@ -58,4 +59,23 @@ type Instance interface {
 type Process interface {
 	PID() int
 	LogPath() string
+}
+
+// Relay is an optional capability for backends that can measure 经节点延迟: how
+// long the engine takes to send one request through a node to the 测试目标.
+//
+// It hangs off Instance, not off the required interfaces, because measuring a
+// relay needs a core that is already running: there is nothing to ask before
+// Start. A backend that cannot do it simply does not implement Relay, and the UI
+// says 不支持 instead of turning onehop's own limit into a node failure.
+//
+// Measuring a relay does not change the selected node and does not restart
+// anything: every node is registered in the running core, so any of them can be
+// measured on demand.
+type Relay interface {
+	// MeasureRelay sends one request through node to target and reports how long
+	// it took. timeout bounds that request as the engine understands it; ctx
+	// cancels the call and must be honoured even though MeasureRelay is not
+	// allowed to block on a node that never answers.
+	MeasureRelay(ctx context.Context, node, target string, timeout time.Duration) (time.Duration, error)
 }

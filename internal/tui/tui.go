@@ -82,6 +82,16 @@ const (
 	// handshakeSlow is the exclusive upper bound of the yellow band; anything
 	// slower is red.
 	handshakeSlow = 150 * time.Millisecond
+
+	// relayWidth is the fixed width of the 经节点 column. Seven cells hold the
+	// longest reading the core can report: "65535ms", the ceiling of the 16-bit
+	// millisecond value the delay endpoint returns.
+	relayWidth = 7
+	// relayFast is the exclusive upper bound of the 经节点 green band.
+	relayFast = 100 * time.Millisecond
+	// relaySlow is the exclusive upper bound of the 经节点 yellow band; anything
+	// slower is red.
+	relaySlow = 300 * time.Millisecond
 )
 
 // Run starts the TUI and blocks until the user quits.
@@ -442,11 +452,13 @@ func (m *model) restart() (tea.Model, tea.Cmd) {
 	return m, m.restartCmd(node)
 }
 
-// measure starts a handshake measurement for the highlighted node.
+// measure measures the highlighted node: its handshake, and — when a core is
+// running — its 经节点延迟.
 //
 // It never sets busy: the measurement runs in the background, so moving the
 // cursor, searching and starting the core keep working while it is in flight.
-// It also never touches the core — the handshake is measured from this machine.
+// It also never touches the core's lifecycle: a stopped core stays stopped, and
+// the relay half then comes back as "needs a core" rather than as a failure.
 func (m *model) measure() (tea.Model, tea.Cmd) {
 	if m.quitting {
 		return m, nil
@@ -457,24 +469,50 @@ func (m *model) measure() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.measuring[node.Name] = true
-	m.status = "正在测握手 → " + node.Name
+	m.status = "正在测延迟 → " + node.Name
 	return m, m.measureCmd(node.Name)
 }
 
-// showMeasurement puts one node's handshake reading in the status line. The
-// node name is appended when the cursor has moved elsewhere meanwhile, so the
-// number is never attributed to the wrong row.
+// showMeasurement puts one node's readings in the status line, both values
+// always, so the narrow layout never hides half the answer. The node name is
+// appended when the cursor has moved elsewhere meanwhile, so a number is never
+// attributed to the wrong row.
 func (m *model) showMeasurement(result core.Measurement) {
-	text := "握手 " + handshakeReading(result.Handshake)
+	text := "握手 " + handshakeReading(result.Handshake) + " · 经节点 " + relayReading(result.Relay)
 	if current, ok := m.current(); !ok || current.Name != result.Node {
 		text += " · " + result.Node
 	}
-	if result.Handshake.Verdict == core.VerdictFailed {
+	if result.Handshake.Verdict == core.VerdictFailed || result.Relay.Verdict == core.VerdictFailed {
 		m.fail(text)
 		return
 	}
 	m.failing = false
 	m.status = text
+}
+
+// relayReading renders a 经节点延迟 result as the words the status line uses.
+//
+// The reasons for having no number are spelled out differently on purpose: a
+// stopped core is something the user can fix, an unsupported backend is not, and
+// neither is a failure of the node.
+func relayReading(result core.RelayResult) string {
+	switch result.Verdict {
+	case core.VerdictMeasured:
+		return formatLatency(result.Latency)
+	case core.VerdictFailed:
+		if result.Err != nil {
+			return "经节点失败: " + result.Err.Error()
+		}
+		return "经节点失败"
+	case core.VerdictUnsupported:
+		return "不支持"
+	case core.VerdictNeedsCore:
+		return "需要先启动内核"
+	case core.VerdictNotApplicable:
+		return "不适用"
+	default:
+		return "未测"
+	}
 }
 
 // handshakeReading renders a handshake result as the words the status line uses.
@@ -623,7 +661,7 @@ func nodeMatches(node subscription.Node, needle string) bool {
 func (m *model) listHeight() int {
 	// header (3) + footer (2) + search line (1)
 	reserved := 6
-	if m.showsHandshakeColumn() {
+	if m.showsHandshakeColumn() || m.showsRelayColumn() {
 		// The column header takes one of the rows the list can use.
 		reserved++
 	}
@@ -691,7 +729,7 @@ func (m *model) renderList() string {
 	indexWidth := len(fmt.Sprintf("%d", len(m.nodes)))
 
 	var builder strings.Builder
-	if m.showsHandshakeColumn() {
+	if m.showsHandshakeColumn() || m.showsRelayColumn() {
 		builder.WriteString(m.renderColumnHeader())
 		builder.WriteString("\n")
 	}
@@ -731,8 +769,8 @@ func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, i
 		typeWidth = 12
 	}
 
-	const gaps = 8 // gutter(2) + mark(2) + four single-space separators
-	nameWidth := m.width - (gaps + indexWidth + typeWidth + addrWidth + handshakeWidth)
+	const gaps = 8 // gutter(2) + mark(2) + four single-space separators before the numbers
+	nameWidth := m.width - (gaps + indexWidth + typeWidth + addrWidth + m.numericWidth())
 	if nameWidth < 8 {
 		nameWidth = 8
 	}
@@ -740,9 +778,36 @@ func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, i
 	name := padRight(runewidth.Truncate(node.Name, nameWidth, "…"), nameWidth)
 	typeText := padRight(runewidth.Truncate(node.Type, typeWidth, "…"), typeWidth)
 	addrText := padLeft(runewidth.Truncate(address, addrWidth, "…"), addrWidth)
-	handshake := m.renderHandshakeCell(node)
 
-	return gutter + mark + index + " " + name + " " + dimStyle.Render(typeText) + " " + addrText + " " + handshake
+	return gutter + mark + index + " " + name + " " + dimStyle.Render(typeText) + " " + addrText + m.renderNumbers(node)
+}
+
+// renderNumbers draws the numeric columns that are currently shown, one leading
+// separator each, so the row and the column header stay in step whichever
+// columns survive the terminal width.
+func (m *model) renderNumbers(node subscription.Node) string {
+	var builder strings.Builder
+	if m.showsHandshakeColumn() {
+		builder.WriteString(" ")
+		builder.WriteString(m.renderHandshakeCell(node))
+	}
+	if m.showsRelayColumn() {
+		builder.WriteString(" ")
+		builder.WriteString(m.renderRelayCell(node))
+	}
+	return builder.String()
+}
+
+// numericWidth is the display width renderNumbers needs, separators included.
+func (m *model) numericWidth() int {
+	width := 0
+	if m.showsHandshakeColumn() {
+		width += 1 + handshakeWidth
+	}
+	if m.showsRelayColumn() {
+		width += 1 + relayWidth
+	}
+	return width
 }
 
 // renderHandshakeCell draws the 握手 column for one node: 未测 and 不适用 are
@@ -767,10 +832,17 @@ func (m *model) renderHandshakeCell(node subscription.Node) string {
 	}
 }
 
-// renderColumnHeader labels the numeric columns above the rows. It is drawn
-// only while the column exists and is right-aligned, so it sits over the cells.
+// renderColumnHeader labels the numeric columns above the rows. Each label is
+// right-aligned inside its own column, so it sits over the cells it names.
 func (m *model) renderColumnHeader() string {
-	return dimStyle.Render(padLeft("握手", m.width))
+	cells := make([]string, 0, 2)
+	if m.showsHandshakeColumn() {
+		cells = append(cells, padLeft("握手", handshakeWidth))
+	}
+	if m.showsRelayColumn() {
+		cells = append(cells, padLeft("经节点", relayWidth))
+	}
+	return dimStyle.Render(padLeft(strings.Join(cells, " "), m.width))
 }
 
 // showsHandshakeColumn reports whether the 握手 column is rendered. The column
@@ -778,6 +850,40 @@ func (m *model) renderColumnHeader() string {
 // it survives a small width.
 func (m *model) showsHandshakeColumn() bool {
 	return true
+}
+
+// showsRelayColumn reports whether the 经节点 column is rendered. Like the
+// handshake column it is always present for now, so the row, the header and the
+// widths all ask one question that the narrow-terminal layout can answer later.
+func (m *model) showsRelayColumn() bool {
+	return true
+}
+
+// renderRelayCell draws the 经节点 column for one node.
+//
+// 未测, 不适用 and 需要内核 are all "—": none of them is a statement about the
+// node, and a stopped core is not a broken node. 不支持 is spelled out because
+// starting the core will never change it, success is the millisecond count, and
+// failure is "✗" — the one state that does blame the node.
+func (m *model) renderRelayCell(node subscription.Node) string {
+	if m.measuring[node.Name] {
+		return dimStyle.Render(padLeft("…", relayWidth))
+	}
+	result, ok := m.measurements[node.Name]
+	if !ok {
+		return dimStyle.Render(padLeft("—", relayWidth))
+	}
+	switch result.Relay.Verdict {
+	case core.VerdictMeasured:
+		text := padLeft(formatLatency(result.Relay.Latency), relayWidth)
+		return bandStyle(relayBand(result.Relay.Latency)).Render(text)
+	case core.VerdictFailed:
+		return errStyle.Render(padLeft("✗", relayWidth))
+	case core.VerdictUnsupported:
+		return dimStyle.Render(padLeft("不支持", relayWidth))
+	default:
+		return dimStyle.Render(padLeft("—", relayWidth))
+	}
 }
 
 // latencyBand is how a latency reading is coloured.
@@ -795,6 +901,20 @@ func handshakeBand(latency time.Duration) latencyBand {
 	case latency < handshakeFast:
 		return bandFast
 	case latency < handshakeSlow:
+		return bandWarn
+	default:
+		return bandSlow
+	}
+}
+
+// relayBand maps a 经节点 latency onto its colour band. The thresholds are wider
+// than the handshake ones: a number that includes a real request through a real
+// node cannot be compared against a bare TCP handshake.
+func relayBand(latency time.Duration) latencyBand {
+	switch {
+	case latency < relayFast:
+		return bandFast
+	case latency < relaySlow:
 		return bandWarn
 	default:
 		return bandSlow
@@ -849,7 +969,7 @@ func (m *model) renderStatus() string {
 }
 
 func (m *model) renderHelp() string {
-	keys := "↑↓/jk 移动  / 搜索  t 握手  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
+	keys := "↑↓/jk 移动  / 搜索  t 测延迟  Enter 启动/切换  s 停止/启动  r 重启  q 退出"
 	if m.keep {
 		keys += "（--keep 保留内核）"
 	}
