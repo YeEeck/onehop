@@ -26,7 +26,9 @@ import (
 	"onehop/internal/tui"
 )
 
-const version = "0.1.0"
+// version is a var, not a const, so -ldflags "-X main.version=..." can
+// actually take effect. (A const silently ignores -X.)
+var version = "0.1.1"
 
 // exitCode lets command functions choose a process exit status.
 type exitCode int
@@ -150,10 +152,14 @@ func cmdRun(args []string) error {
 
 	_ = fs.Parse(args)
 
-	// Safety rail: LAN exposure must be explicit. Refusing here means a typo'd
-	// --listen can never quietly publish an unauthenticated proxy.
-	if *allowLAN == false && isWildcardListen(*listen) {
-		return usageError("--listen " + *listen + " 会把无认证代理暴露到网络；请显式加 --allow-lan")
+	// Safety rail: anything outside loopback must be explicit.
+	//
+	// This also keeps the UI honest. mihomo ignores bind-address while
+	// allow-lan is off and forces 127.0.0.1, so accepting "--listen 192.168.x.x"
+	// without --allow-lan would leave the header advertising an address nothing
+	// is listening on.
+	if !*allowLAN && !core.IsLoopbackListen(*listen) {
+		return usageError("--listen " + *listen + " 不是回环地址；代理端口没有认证，且 mihomo 在未开启 allow-lan 时会强制绑到 127.0.0.1。若确实要监听该地址，请显式加 --allow-lan")
 	}
 
 	result, err := common.load()
@@ -268,15 +274,6 @@ func stopOnSignal(session *core.Session, keep bool) {
 		_ = session.Stop(ctx)
 		os.Exit(130)
 	}()
-}
-
-func isWildcardListen(listen string) bool {
-	switch strings.TrimSpace(listen) {
-	case "", "0.0.0.0", "::", "[::]", "*":
-		return true
-	default:
-		return false
-	}
 }
 
 func cmdList(args []string) error {

@@ -692,7 +692,8 @@ func listenLabel(listen string, port int, allowLAN bool) string {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	if allowLAN {
+	// Only advertise LAN exposure when the address actually reaches off-box.
+	if allowLAN && !core.IsLoopbackListen(host) {
 		return fmt.Sprintf("%s:%d (LAN)", host, port)
 	}
 	return fmt.Sprintf("%s:%d", host, port)

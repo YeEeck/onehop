@@ -4,23 +4,28 @@ import (
 	"testing"
 
 	"github.com/mattn/go-runewidth"
+
+	"onehop/internal/core"
 )
 
-// TestIsWildcardListen guards the rail that stops a typo from publishing an
-// unauthenticated proxy to the network.
-func TestIsWildcardListen(t *testing.T) {
-	wildcards := []string{"", "0.0.0.0", "::", "[::]", "*", " 0.0.0.0 "}
-	for _, value := range wildcards {
-		if !isWildcardListen(value) {
-			t.Errorf("isWildcardListen(%q) = false, want true", value)
-		}
+// TestNonLoopbackListenNeedsAllowLAN guards the rail that stops a typo from
+// publishing an unauthenticated proxy — and keeps the UI from advertising an
+// address mihomo would not actually bind.
+func TestNonLoopbackListenNeedsAllowLAN(t *testing.T) {
+	err := dispatch([]string{"run", "-c", "../../testdata/sample.yaml", "--listen", "0.0.0.0", "--no-provider"})
+	if err == nil {
+		t.Fatal("0.0.0.0 未加 --allow-lan 时应当拒绝启动")
 	}
 
-	loopback := []string{"127.0.0.1", "::1", "localhost", "192.168.1.10"}
-	for _, value := range loopback {
-		if isWildcardListen(value) {
-			t.Errorf("isWildcardListen(%q) = true, want false", value)
-		}
+	err = dispatch([]string{"run", "-c", "../../testdata/sample.yaml", "--listen", "192.168.1.10", "--no-provider"})
+	if err == nil {
+		t.Fatal("非回环 IP 未加 --allow-lan 时应当拒绝启动")
+	}
+
+	// A loopback address with no --allow-lan is the normal path; it must get
+	// past the guard (it fails later, on the subscription/core lookup).
+	if core.IsLoopbackListen("127.0.0.1") != true {
+		t.Fatal("127.0.0.1 应当被认作回环")
 	}
 }
 

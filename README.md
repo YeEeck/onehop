@@ -188,7 +188,7 @@ onehop run -c ./airport.yaml
 ## 安全边界
 
 - **代理端口没有认证。** mihomo 的 mixed-port 接受任何能连上它的客户端。默认只听回环正是因为这个。
-- `--allow-lan` 会把它暴露到局域网；同网段的任何人都能借你的节点上网。只在明确需要时开启。若 `--listen` 写成 `0.0.0.0` 却没给 `--allow-lan`，onehop 会直接拒绝启动。
+- `--listen` 只要不是回环地址（`0.0.0.0`、具体网卡 IP、`::`），就必须显式给 `--allow-lan`，否则直接拒绝启动。这条不只是防手滑：mihomo 在 `allow-lan` 关闭时会忽略 `bind-address` 强行绑 `127.0.0.1`，不拦的话界面会显示一个实际没在监听的地址。
 - controller API 只在 `127.0.0.1` 上、带随机 secret，不对外。
 - 日志与终端输出都不打印节点密码、UUID、订阅 token；provider URL 里的 token 也被从错误信息里剥掉。
 - 退出时会发 `SIGTERM` 给整个进程组，超时再 `SIGKILL`；`SIGHUP`（比如 SSH 断线）也会触发停止，不留孤儿进程。
