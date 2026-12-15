@@ -7,6 +7,8 @@ onehop list -c ./airport.yaml
 onehop run  -c ./airport.yaml -p 7890
 ```
 
+手里只有订阅链接时，先用 `onehop fetch` 下载成订阅（默认 `./subscription.yaml`），再把保存路径交给 `-c`。
+
 设计上只做一件事：**把订阅里的节点平铺出来，让你选一个，然后只跑这一个节点。**
 
 订阅里的 `rules`、`proxy-groups`、`rule-providers`、`dns`、`listeners` 一律忽略。生成的运行配置里只有全部节点、一个 `PROXY` 选择组（你选的那个排第一），和唯一一条 `MATCH,PROXY`。节点全部写进配置是为了切换时不必重启内核，但真正在用的永远只有 `PROXY` 里选中的那一个。
@@ -72,6 +74,50 @@ mihomo -d <dataDir> -f <dataDir>/runtime.yaml
 
 ## 用法
 
+`run`、`list`、`check` 只读取本地订阅；手里只有订阅链接时，先用 `onehop fetch` 下载成订阅，再把保存路径交给 `-c`。
+
+### `onehop fetch`
+
+```bash
+onehop fetch https://example.com/subscription
+onehop fetch -o ./airport.yaml --force https://example.com/subscription
+```
+
+把订阅链接指向的 mihomo/Clash 订阅保存成一份本地订阅，然后继续用现有的 `-c` 流程。下载不依赖内核，也不需要 root 权限。语法：
+
+```text
+onehop fetch [-o <文件路径>] [--force] <订阅链接>
+```
+
+- 只接受一个显式带 `http://` 或 `https://` 且包含主机名的订阅链接；缺少或多余的位置参数、以及无法解析、不是 http/https 或缺少主机名的链接，都按用法错误退出。
+- 选项必须写在订阅链接之前；写在链接之后会按多余位置参数报用法错误。
+
+| 选项 | 默认 | 说明 |
+| --- | --- | --- |
+| `-o, --output` | `./subscription.yaml` | 保存路径（不是目录）。相对路径相对当前工作目录解析，也可以是绝对路径或当前目录外的路径；成功输出原样显示你给出的路径文本，不补 `./`、不转成绝对路径。父目录必须已存在，不会自动创建。 |
+| `--force` | `false` | 下载与结构校验都成功后原子替换已存在的目标；目标不能是目录。替换符号链接时只替换链接本身。 |
+
+**成功输出与退出码。** 成功时 stdout 恰好两行（下例为默认路径），stderr 为空；带 `-o` 时两行都显示你给出的路径文本：
+
+```text
+已保存: ./subscription.yaml
+下一步: onehop check -c ./subscription.yaml
+```
+
+`fetch` 只负责下载，不会自动执行 `check` 或 `run`，不启动内核，也不打印节点数量、provider 警告或其他内容。退出码：成功 `0`；用法错误（缺少/多余位置参数、订阅链接不合法、`-o` 为空、未知旗标或旗标值非法）`2`；运行失败（目标冲突、路径错误、下载/HTTP/超时/超限、结构校验失败、保存失败）`1`。错误写 stderr，成功信息写 stdout。
+
+**校验范围。** 只看响应字节，不看 `Content-Type`：内容必须是一个 YAML 映射，且 `proxies` 是非空列表或 `proxy-providers` 是非空映射（满足一项即可）。空响应、无效 YAML、顶层不是映射、只有 `rules` 的文档、HTML 登录/错误页、base64 通用订阅，以及 `proxies` 或 `proxy-providers` 为空或类型不符，都会在保存前被拒绝；错误会说明 onehop 只接受 mihomo/Clash YAML 订阅，不回显响应正文或订阅链接。这是轻量结构校验：不检查节点字段，不展开、不下载、不解析 provider 目标，也不改写 provider 引用，所以只含非空 `proxy-providers` 的订阅也能通过。更严格的节点与 provider 校验由 `onehop check -c` 负责。`fetch` 不做 base64 或其他客户端订阅格式的转换。
+
+**保存内容。** 原样保存响应字节：不重新序列化、不删除注释或未知字段、不裁剪空白、不改写 provider 引用；文件名也不从 `Content-Disposition` 或订阅链接推导，默认固定为 `subscription.yaml`。保存的文件权限为 `0600`，即使覆盖了权限更宽的旧文件也会收紧到 `0600`。
+
+**目标路径与覆盖。** 默认目标是当前工作目录的 `subscription.yaml`，成功输出显示为 `./subscription.yaml`。目标是目录（不论是否带 `--force`）、父目录不存在或父路径不是目录时直接失败，且不发起网络请求；未带 `--force` 时任何已存在的目标条目（普通文件、目录、符号链接）都按冲突处理，同样在任何请求发出前失败。下载、校验或保存失败都不会创建或留下未完成的目标，也不会修改已有目标。带 `--force` 时先完整下载并通过结构校验，再把内容写入目标同目录的临时文件、设置权限 `0600`、关闭，最后重命名替换目标；只有替换前所有步骤都成功才会替换，下载、校验、写入（含关闭）失败都会保留旧目标并清理临时文件。替换是原子的：读取者看到的要么是旧目标，要么是完整的新目标。`--force` 替换符号链接时只替换链接本身，不写链接指向的文件；未带 `--force` 时符号链接同样算冲突。`--force` 下目标尚不存在时直接创建。
+
+**下载边界。** 只使用 GET，固定发送 `User-Agent: clash.meta`，不支持自定义请求头；只接受 2xx，非 2xx 只报状态码，不回显响应体。整个请求（含重定向与读取响应体）20 秒超时，响应体超过 32 MiB 失败，不自动重试（超时、网络错误和 5xx 都不重试）。最多跟随 10 跳重定向，允许 HTTP→HTTPS、同协议和跨主机重定向，但拒绝 HTTPS→HTTP 降级，且不会请求降级目标。TLS 证书按标准校验，没有跳过校验的开关。沿用 Go 默认传输，因此环境中的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（及小写形式）等代理设置继续生效。订阅链接（含查询参数与用户信息）不会出现在 stdout、stderr、错误信息或警告中。
+
+**远程 provider 下载。** 现有 `proxy-providers` 的远程（`type: http` / `https`）下载也使用同一套规则：固定 `User-Agent: clash.meta`、20 秒超时、32 MiB 上限、不重试、最多 10 跳重定向、URL 脱敏，并且同样拒绝 HTTPS→HTTP 降级。**这是本次唯一有意改变的既有行为**：以前会继续跟随的 HTTPS→HTTP 降级重定向，现在会明确失败（失败发生在请求降级目标之前）；其余 provider 行为（下载失败时的 warning/错误语义、override、循环引用检测、provider URL 的 token 脱敏）保持不变。这里的 provider URL 是 `proxy-providers` 的下载地址，不是订阅链接。
+
+**不提供。** 不自动更新或记住订阅链接，不批量下载，不从标准输入读取订阅链接，不把订阅链接作为 `run`/`list`/`check` 的输入（它们仍然只接受通过 `-c` 指定的本地订阅）；不支持自定义请求头或 User-Agent、跳过 TLS 校验（没有 `--insecure`）、可配置的超时/重试/大小上限；不提供 `--json` 或其他机器可读输出，不把响应写到 stdout；不转换 base64，不展开、下载、快照或改写 `proxy-providers`，不自动创建父目录。
+
 ### `onehop list`
 
 ```bash
@@ -87,7 +133,7 @@ onehop list -c ./airport.yaml --json
 onehop check -c ./airport.yaml
 ```
 
-只解析、只报告节点数量与警告，不启动任何东西。适合先确认订阅没坏。
+只解析订阅并报告节点数量与警告，不启动任何东西。适合先确认订阅没坏；`fetch` 之后也用它做更严格的节点与 provider 校验。默认会下载并展开远程 provider（`--no-provider` 禁用，`--max-depth` 限制递归深度）。
 
 ### `onehop run`
 
@@ -201,7 +247,7 @@ onehop run -c ./airport.yaml
 
 ## 文件与清理
 
-一切都在一个目录里：
+运行时数据都在一个目录里：
 
 ```text
 ~/.local/share/onehop/          # 0700（遵循 $XDG_DATA_HOME）
@@ -213,14 +259,16 @@ onehop run -c ./airport.yaml
 - `runtime.yaml` 含节点凭据，权限 `0600`，**内核停止时立即删除**。
 - 不写 `/etc`、不装 systemd unit、不需要 root。
 - 卸载：`rm -rf ~/.local/share/onehop`，完事。
-- 原始订阅文件只读，永不修改。
+- `run`、`list`、`check` 对 `-c` 指向的订阅只读，永不修改；只有 `fetch --force` 会替换已有目标，且仅在下载与结构校验都成功后替换。
+- `fetch` 默认不写入这个数据目录：订阅保存到当前目录的 `./subscription.yaml`，或用 `-o` 指定路径，权限 `0600`。
 
 ## 安全边界
 
 - **代理端口没有认证。** mihomo 的 mixed-port 接受任何能连上它的客户端。默认只听回环正是因为这个。
 - `--listen` 只要不是回环地址（`0.0.0.0`、具体网卡 IP、`::`），就必须显式给 `--allow-lan`，否则直接拒绝启动。这条不只是防手滑：mihomo 在 `allow-lan` 关闭时会忽略 `bind-address` 强行绑 `127.0.0.1`，不拦的话界面会显示一个实际没在监听的地址。
 - controller API 只在 `127.0.0.1` 上、带随机 secret，不对外。
-- 日志与终端输出都不打印节点密码、UUID、订阅 token；provider URL 里的 token 也被从错误信息里剥掉。
+- 日志与终端输出都不打印节点密码、UUID、订阅 token；`fetch` 的订阅链接（含查询参数与用户信息）和远程 provider 的 URL（含 token）都不会出现在 stdout、stderr 或错误信息里。
+- `fetch` 与远程 provider 下载共用同一套边界：固定 `User-Agent: clash.meta`、标准 TLS 校验（没有跳过校验的开关）、20 秒超时、32 MiB 上限、不自动重试、最多 10 跳重定向，并拒绝 HTTPS→HTTP 降级；不支持自定义请求头。
 - 退出时会发 `SIGTERM` 给整个进程组，超时再 `SIGKILL`；`SIGHUP`（比如 SSH 断线）也会触发停止，不留孤儿进程。
 
 ## 实现要点
@@ -242,6 +290,8 @@ make integration     # 需要真实 mihomo
 覆盖面：
 
 - YAML 解析、provider（inline / file / http）、override、重名、循环引用、token 不外泄
+- 订阅下载：`fetch` 的参数与退出码、结构校验的接受/拒绝、原样保存与 `0600` 权限、默认路径与 `-o`、冲突检查先于网络请求、`--force` 原子替换与失败保留旧目标、符号链接语义、成功输出、URL 与响应正文不外泄
+- 共享下载边界：固定 UA `clash.meta`、2xx 判定、32 MiB 上限、超时、不重试、10 跳重定向上限、HTTP→HTTPS 放行、HTTPS→HTTP 降级拒绝（不请求降级目标）、TLS 校验、错误不含 URL；远程 provider 同样拒绝降级，override/循环引用/token 脱敏不回归
 - 最小配置生成：只有 `MATCH,PROXY`、选中节点排第一、订阅端口被覆盖、协议字段原样保留
 - TUI：渲染、搜索、光标、Enter/启动/切换、`q` 停内核、`--keep` 不停内核
 - 会话状态机：启动/切换/停止/重启、运行配置清理
@@ -250,7 +300,7 @@ make integration     # 需要真实 mihomo
 
 ## 非目标
 
-v1 不做：规则引擎、TUN、systemd 服务、多节点同时运行、订阅自动更新、GUI。
+v1 不做：规则引擎、TUN、systemd 服务、多节点同时运行、订阅自动更新、GUI。`fetch` 也不做：base64 或其他通用订阅格式转换、批量下载、从标准输入读取订阅链接、自定义请求头或 User-Agent、跳过 TLS 校验、`--json` 等机器可读输出；`run`/`list`/`check` 仍只接受通过 `-c` 指定的本地订阅，不会直接下载订阅链接，也不展开或改写 `proxy-providers`。
 
 ## 与交接文档的一处偏离
 
