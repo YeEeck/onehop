@@ -165,6 +165,90 @@ func requireOnlyTarget(t *testing.T, dir string) {
 	}
 }
 
+func fetchContractFor(display string) string {
+	return "已保存: " + display + "\n下一步: onehop check -c " + display + "\n"
+}
+
+func requireDirNames(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读取目录 %s: %v", dir, err)
+	}
+	got := make([]string, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for i, entry := range entries {
+		got[i] = entry.Name()
+		seen[entry.Name()] = true
+	}
+	if len(got) != len(want) {
+		t.Fatalf("目录 %s 应当有 %v，实际: %v", dir, want, got)
+	}
+	for _, name := range want {
+		if !seen[name] {
+			t.Fatalf("目录 %s 缺少 %q，实际: %v", dir, name, got)
+		}
+	}
+}
+
+func requireFileBytes(t *testing.T, path string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取 %s: %v", path, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s 内容不一致:\n got %q\nwant %q", path, got, want)
+	}
+}
+
+func requireFileContentAndMode(t *testing.T, path string, want []byte) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("目标文件应当存在: %v", err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("目标 %s 应当是普通文件，模式 %v", path, info.Mode())
+	}
+	requireFileBytes(t, path, want)
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("目标 %s 权限 = %o, want 600", path, info.Mode().Perm())
+	}
+}
+
+func requireFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("读取 %s 权限: %v", path, err)
+	}
+	if info.Mode().Perm() != want {
+		t.Fatalf("%s 权限 = %o, want %o", path, info.Mode().Perm(), want)
+	}
+}
+
+func createSymlinkOrSkip(t *testing.T, oldname, newname string) {
+	t.Helper()
+	if err := os.Symlink(oldname, newname); err != nil {
+		t.Skipf("当前平台无法创建符号链接，跳过对应用例: %v", err)
+	}
+}
+
+func requirePreflightFailure(t *testing.T, r cliRun, hits *atomic.Int32, rawURL string) {
+	t.Helper()
+	requireRuntimeExit(t, r)
+	if hits.Load() != 0 {
+		t.Fatalf("目标检查失败时不应发出请求，实际 %d 次", hits.Load())
+	}
+	requireNoLeak(t, "err", r.err.Error(), rawURL, fetchTestToken, "token=")
+	requireNoLeak(t, "stderr", r.stderr, rawURL, fetchTestToken, "token=")
+	requireNoLeak(t, "stdout", r.stdout, rawURL, fetchTestToken, "token=")
+}
+
 func newFetchBodyServer(t *testing.T, status int, body string) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
@@ -381,6 +465,11 @@ func TestFetchUsageErrors(t *testing.T) {
 		{name: "empty url", args: []string{"fetch", ""}},
 		{name: "unknown flag", args: []string{"fetch", "--bogus", srv.URL + "/sub?token=" + fetchTestToken}},
 		{name: "unknown flag carrying url", args: []string{"fetch", "--url=" + srv.URL + "/sub?token=" + fetchTestToken}},
+		{name: "empty short output", args: []string{"fetch", "-o", "", srv.URL + "/sub?token=" + fetchTestToken}},
+		{name: "empty long output", args: []string{"fetch", "--output=", srv.URL + "/sub?token=" + fetchTestToken}},
+		{name: "blank output", args: []string{"fetch", "-o", "   ", srv.URL + "/sub?token=" + fetchTestToken}},
+		{name: "missing output value", args: []string{"fetch", "-o"}},
+		{name: "flags after url", args: []string{"fetch", srv.URL + "/sub?token=" + fetchTestToken, "-o", "out.yaml"}},
 	}
 
 	for _, tc := range cases {
@@ -525,9 +614,499 @@ func TestUsageIncludesFetch(t *testing.T) {
 	if r.stderr != "" {
 		t.Fatalf("help 不应写 stderr: %q", r.stderr)
 	}
-	for _, want := range []string{"onehop fetch", "<订阅链接>", "./subscription.yaml"} {
+	for _, want := range []string{"onehop fetch", "[-o <文件路径>]", "[--force]", "<订阅链接>", "./subscription.yaml", "-o, --output", "父目录"} {
 		if !strings.Contains(r.stdout, want) {
 			t.Fatalf("help 缺少 %q:\n%s", want, r.stdout)
 		}
 	}
+}
+
+func TestFetchOutputOptionPaths(t *testing.T) {
+	body := "# keep\nproxies:\n  - name: node-a\n    type: ss\n"
+
+	t.Run("relative path displays user text verbatim", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "subs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srv, hits := newFetchBodyServer(t, http.StatusOK, body)
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		// The leading "./" must survive in the reported path: the display is
+		// the user's text, not a cleaned or absolutized path.
+		display := "." + string(os.PathSeparator) + filepath.Join("subs", "custom.yaml")
+		r := runCLI(t, dir, "fetch", "-o", display, rawURL)
+
+		if r.err != nil {
+			t.Fatalf("fetch -o 应当成功: %v; stdout=%q stderr=%q", r.err, r.stdout, r.stderr)
+		}
+		if r.stdout != fetchContractFor(display) {
+			t.Fatalf("stdout = %q, want %q", r.stdout, fetchContractFor(display))
+		}
+		if r.stderr != "" {
+			t.Fatalf("成功时 stderr 应当为空: %q", r.stderr)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("请求次数 = %d, want 1", hits.Load())
+		}
+		requireFileContentAndMode(t, filepath.Join(dir, "subs", "custom.yaml"), []byte(body))
+		requireDirNames(t, filepath.Join(dir, "subs"), "custom.yaml")
+		requireDirNames(t, dir, "subs")
+		requireNoLeak(t, "stdout", r.stdout, rawURL, fetchTestToken, "token=")
+		requireNoLeak(t, "stderr", r.stderr, rawURL, fetchTestToken, "token=")
+	})
+
+	t.Run("absolute path outside cwd", func(t *testing.T) {
+		dir := t.TempDir()
+		outside := t.TempDir()
+		target := filepath.Join(outside, "absolute.yaml")
+		srv, hits := newFetchBodyServer(t, http.StatusOK, body)
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "--output", target, rawURL)
+
+		if r.err != nil {
+			t.Fatalf("fetch --output 应当成功: %v; stdout=%q stderr=%q", r.err, r.stdout, r.stderr)
+		}
+		if r.stdout != fetchContractFor(target) {
+			t.Fatalf("stdout = %q, want %q", r.stdout, fetchContractFor(target))
+		}
+		if r.stderr != "" {
+			t.Fatalf("成功时 stderr 应当为空: %q", r.stderr)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("请求次数 = %d, want 1", hits.Load())
+		}
+		requireFileContentAndMode(t, target, []byte(body))
+		requireDirNames(t, outside, "absolute.yaml")
+		requireDirNames(t, dir)
+	})
+
+	t.Run("relative path outside cwd", func(t *testing.T) {
+		base := t.TempDir()
+		work := filepath.Join(base, "work")
+		outside := filepath.Join(base, "outside")
+		if err := os.Mkdir(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		display := filepath.Join("..", "outside", "saved.yaml")
+		srv, hits := newFetchBodyServer(t, http.StatusOK, body)
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, work, "fetch", "-o", display, rawURL)
+
+		if r.err != nil {
+			t.Fatalf("fetch -o 到当前目录外应当成功: %v; stdout=%q stderr=%q", r.err, r.stdout, r.stderr)
+		}
+		if r.stdout != fetchContractFor(display) {
+			t.Fatalf("stdout = %q, want %q", r.stdout, fetchContractFor(display))
+		}
+		if r.stderr != "" {
+			t.Fatalf("成功时 stderr 应当为空: %q", r.stderr)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("请求次数 = %d, want 1", hits.Load())
+		}
+		requireFileContentAndMode(t, filepath.Join(outside, "saved.yaml"), []byte(body))
+		requireDirNames(t, outside, "saved.yaml")
+		requireDirNames(t, work)
+	})
+}
+
+func TestFetchOutputPathErrorsBeforeAnyRequest(t *testing.T) {
+	t.Run("missing parent directory", func(t *testing.T) {
+		dir := t.TempDir()
+		srv, hits := newFetchBodyServer(t, http.StatusOK, "proxies:\n  - name: should-not-be-fetched\n")
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "-o", filepath.Join("missing", "out.yaml"), rawURL)
+
+		requirePreflightFailure(t, r, hits, rawURL)
+		if !strings.Contains(r.err.Error(), "不存在") {
+			t.Fatalf("错误应当说明父目录不存在: %v", r.err)
+		}
+		requireDirNames(t, dir)
+	})
+
+	t.Run("parent is a file", func(t *testing.T) {
+		dir := t.TempDir()
+		parent := filepath.Join(dir, "not-a-dir")
+		if err := os.WriteFile(parent, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srv, hits := newFetchBodyServer(t, http.StatusOK, "proxies:\n  - name: should-not-be-fetched\n")
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "-o", filepath.Join("not-a-dir", "out.yaml"), rawURL)
+
+		requirePreflightFailure(t, r, hits, rawURL)
+		if !strings.Contains(r.err.Error(), "目录") {
+			t.Fatalf("错误应当说明父路径不是目录: %v", r.err)
+		}
+		requireFileBytes(t, parent, []byte("keep"))
+		requireDirNames(t, dir, "not-a-dir")
+	})
+
+	for _, force := range []bool{false, true} {
+		name := "target is a directory without force"
+		if force {
+			name = "target is a directory with force"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target")
+			if err := os.Mkdir(target, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(target, "keep.txt"), []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			srv, hits := newFetchBodyServer(t, http.StatusOK, "proxies:\n  - name: should-not-be-fetched\n")
+			rawURL := srv.URL + "/sub?token=" + fetchTestToken
+			args := []string{"fetch"}
+			if force {
+				args = append(args, "--force")
+			}
+			args = append(args, "-o", "target", rawURL)
+			r := runCLI(t, dir, args...)
+
+			requirePreflightFailure(t, r, hits, rawURL)
+			if !strings.Contains(r.err.Error(), "目录") {
+				t.Fatalf("错误应当说明目标是目录: %v", r.err)
+			}
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatalf("目标目录应当保留: %v", err)
+			}
+			if !info.IsDir() {
+				t.Fatalf("目标应当仍是目录")
+			}
+			requireDirNames(t, target, "keep.txt")
+			requireDirNames(t, dir, "target")
+		})
+	}
+
+	t.Run("absolute missing parent is not created", func(t *testing.T) {
+		base := t.TempDir()
+		work := filepath.Join(base, "work")
+		if err := os.Mkdir(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		missingParent := filepath.Join(base, "missing")
+		srv, hits := newFetchBodyServer(t, http.StatusOK, "proxies:\n  - name: should-not-be-fetched\n")
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, work, "fetch", "-o", filepath.Join(missingParent, "out.yaml"), rawURL)
+
+		requirePreflightFailure(t, r, hits, rawURL)
+		if _, err := os.Stat(missingParent); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("不应自动创建父目录，Stat err=%v", err)
+		}
+		requireDirNames(t, work)
+	})
+}
+
+func TestFetchOutputNoForceConflictsBeforeAnyRequest(t *testing.T) {
+	t.Run("regular file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "existing.yaml")
+		original := []byte("keep this subscription\n")
+		if err := os.WriteFile(target, original, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srv, hits := newFetchBodyServer(t, http.StatusOK, "proxies:\n  - name: replacement\n")
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "-o", "existing.yaml", rawURL)
+
+		requirePreflightFailure(t, r, hits, rawURL)
+		if !strings.Contains(r.err.Error(), "已存在") {
+			t.Fatalf("错误应当说明目标已存在: %v", r.err)
+		}
+		requireFileBytes(t, target, original)
+		requireFileMode(t, target, 0o644)
+		requireDirNames(t, dir, "existing.yaml")
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		realPath := filepath.Join(dir, "real.yaml")
+		original := []byte("real subscription\n")
+		if err := os.WriteFile(realPath, original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(dir, "link.yaml")
+		createSymlinkOrSkip(t, realPath, linkPath)
+		srv, hits := newFetchBodyServer(t, http.StatusOK, "proxies:\n  - name: replacement\n")
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "-o", "link.yaml", rawURL)
+
+		requirePreflightFailure(t, r, hits, rawURL)
+		if !strings.Contains(r.err.Error(), "已存在") {
+			t.Fatalf("错误应当说明符号链接目标已存在: %v", r.err)
+		}
+		info, err := os.Lstat(linkPath)
+		if err != nil {
+			t.Fatalf("符号链接应当保留: %v", err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("未带 --force 时不应替换符号链接")
+		}
+		requireFileBytes(t, realPath, original)
+		requireDirNames(t, dir, "link.yaml", "real.yaml")
+	})
+}
+
+func TestFetchNoForceCreationDoesNotClobberTargetCreatedDuringDownload(t *testing.T) {
+	dir := t.TempDir()
+	display := "race.yaml"
+	target := filepath.Join(dir, display)
+	appeared := []byte("created while the subscription was downloading\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := os.WriteFile(target, appeared, 0o644); err != nil {
+			t.Errorf("在下载期间创建目标失败: %v", err)
+		}
+		_, _ = io.WriteString(w, "proxies:\n  - name: replacement\n")
+	}))
+	defer srv.Close()
+	rawURL := srv.URL + "/sub?token=" + fetchTestToken
+	r := runCLI(t, dir, "fetch", "-o", display, rawURL)
+
+	requireRuntimeExit(t, r)
+	if !strings.Contains(r.err.Error(), "已存在") {
+		t.Fatalf("目标在下载期间出现时应当按冲突处理: %v", r.err)
+	}
+	requireNoLeak(t, "err", r.err.Error(), rawURL, srv.URL, fetchTestToken, "token=")
+	requireFileBytes(t, target, appeared)
+	requireDirNames(t, dir, display)
+}
+
+func TestFetchForceCreatesMissingTargets(t *testing.T) {
+	body := "# raw\nproxies:\n  - name: node-a\n    type: ss\n"
+
+	t.Run("with output option", func(t *testing.T) {
+		dir := t.TempDir()
+		display := "new.yaml"
+		srv, hits := newFetchBodyServer(t, http.StatusOK, body)
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "--force", "-o", display, rawURL)
+
+		if r.err != nil {
+			t.Fatalf("--force 在目标不存在时应当成功: %v; stdout=%q stderr=%q", r.err, r.stdout, r.stderr)
+		}
+		if r.stdout != fetchContractFor(display) {
+			t.Fatalf("stdout = %q, want %q", r.stdout, fetchContractFor(display))
+		}
+		if r.stderr != "" {
+			t.Fatalf("成功时 stderr 应当为空: %q", r.stderr)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("请求次数 = %d, want 1", hits.Load())
+		}
+		requireFileContentAndMode(t, filepath.Join(dir, display), []byte(body))
+		requireDirNames(t, dir, display)
+		requireNoLeak(t, "stdout", r.stdout, rawURL, fetchTestToken, "token=")
+		requireNoLeak(t, "stderr", r.stderr, rawURL, fetchTestToken, "token=")
+	})
+
+	t.Run("default target", func(t *testing.T) {
+		dir := t.TempDir()
+		srv, hits := newFetchBodyServer(t, http.StatusOK, body)
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "--force", rawURL)
+
+		if r.err != nil {
+			t.Fatalf("--force 在默认目标不存在时应当成功: %v; stdout=%q stderr=%q", r.err, r.stdout, r.stderr)
+		}
+		if r.stdout != fetchContract {
+			t.Fatalf("stdout = %q, want %q", r.stdout, fetchContract)
+		}
+		if r.stderr != "" {
+			t.Fatalf("成功时 stderr 应当为空: %q", r.stderr)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("请求次数 = %d, want 1", hits.Load())
+		}
+		requireFileContentAndMode(t, filepath.Join(dir, fetchTestName), []byte(body))
+		requireDirNames(t, dir, fetchTestName)
+	})
+}
+
+func TestFetchForceReplacesExistingFileAndTightensMode(t *testing.T) {
+	dir := t.TempDir()
+	display := "existing.yaml"
+	target := filepath.Join(dir, display)
+	if err := os.WriteFile(target, []byte("old subscription that must be replaced\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := "# new\nproxies:\n  - name: node-b\n    type: vmess\nunknown: true\n"
+	srv, hits := newFetchBodyServer(t, http.StatusOK, body)
+	rawURL := srv.URL + "/sub?token=" + fetchTestToken
+	r := runCLI(t, dir, "fetch", "-o", display, "--force", rawURL)
+
+	if r.err != nil {
+		t.Fatalf("--force 替换已有文件应当成功: %v; stdout=%q stderr=%q", r.err, r.stdout, r.stderr)
+	}
+	if r.stdout != fetchContractFor(display) {
+		t.Fatalf("stdout = %q, want %q", r.stdout, fetchContractFor(display))
+	}
+	if r.stderr != "" {
+		t.Fatalf("成功时 stderr 应当为空: %q", r.stderr)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("请求次数 = %d, want 1", hits.Load())
+	}
+	requireFileContentAndMode(t, target, []byte(body))
+	requireDirNames(t, dir, display)
+	requireNoLeak(t, "stdout", r.stdout, rawURL, fetchTestToken, "token=")
+	requireNoLeak(t, "stderr", r.stderr, rawURL, fetchTestToken, "token=")
+}
+
+func TestFetchForceFailuresPreserveExistingTarget(t *testing.T) {
+	original := []byte("old subscription stays\n")
+	newExisting := func(t *testing.T) (dir, target string) {
+		t.Helper()
+		dir = t.TempDir()
+		target = filepath.Join(dir, "existing.yaml")
+		if err := os.WriteFile(target, original, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir, target
+	}
+
+	t.Run("network failure", func(t *testing.T) {
+		dir, target := newExisting(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "proxies:\n  - name: never-reached\n")
+		}))
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		srv.Close()
+
+		r := runCLI(t, dir, "fetch", "--force", "-o", "existing.yaml", rawURL)
+		requireRuntimeExit(t, r)
+		requireNoLeak(t, "err", r.err.Error(), rawURL, srv.URL, fetchTestToken, "token=")
+		requireNoLeak(t, "stderr", r.stderr, rawURL, srv.URL, fetchTestToken, "token=")
+		requireFileBytes(t, target, original)
+		requireFileMode(t, target, 0o644)
+		requireDirNames(t, dir, "existing.yaml")
+	})
+
+	t.Run("non-2xx", func(t *testing.T) {
+		dir, target := newExisting(t)
+		const body = "SECRET-BODY-MARKER"
+		srv, hits := newFetchBodyServer(t, http.StatusInternalServerError, body)
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "--force", "-o", "existing.yaml", rawURL)
+
+		requireRuntimeExit(t, r)
+		if hits.Load() != 1 {
+			t.Fatalf("请求次数 = %d, want 1", hits.Load())
+		}
+		if !strings.Contains(r.err.Error(), "500") {
+			t.Fatalf("错误应当包含状态码: %v", r.err)
+		}
+		requireNoLeak(t, "err", r.err.Error(), rawURL, srv.URL, fetchTestToken, "token=", body)
+		requireNoLeak(t, "stderr", r.stderr, rawURL, srv.URL, fetchTestToken, "token=", body)
+		requireFileBytes(t, target, original)
+		requireFileMode(t, target, 0o644)
+		requireDirNames(t, dir, "existing.yaml")
+	})
+
+	t.Run("validation failure", func(t *testing.T) {
+		dir, target := newExisting(t)
+		const marker = "SECRET-BODY-MARKER"
+		srv, hits := newFetchBodyServer(t, http.StatusOK, "<!DOCTYPE html><html><body>"+marker+"</body></html>\n")
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "--force", "-o", "existing.yaml", rawURL)
+
+		requireRuntimeExit(t, r)
+		if hits.Load() != 1 {
+			t.Fatalf("请求次数 = %d, want 1", hits.Load())
+		}
+		requireNoLeak(t, "err", r.err.Error(), rawURL, srv.URL, fetchTestToken, "token=", marker)
+		requireNoLeak(t, "stderr", r.stderr, rawURL, srv.URL, fetchTestToken, "token=", marker)
+		requireFileBytes(t, target, original)
+		requireFileMode(t, target, 0o644)
+		requireDirNames(t, dir, "existing.yaml")
+	})
+
+	t.Run("temporary file creation failure", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows 不使用 POSIX 目录权限")
+		}
+		dir, target := newExisting(t)
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Skipf("无法将目录设为只读: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		probe, err := os.CreateTemp(dir, "probe-*")
+		if err == nil {
+			_ = probe.Close()
+			_ = os.Remove(probe.Name())
+			t.Skip("当前用户仍可写入只读目录（可能以 root 运行），跳过")
+		}
+
+		srv, hits := newFetchBodyServer(t, http.StatusOK, "proxies:\n  - name: replacement\n")
+		rawURL := srv.URL + "/sub?token=" + fetchTestToken
+		r := runCLI(t, dir, "fetch", "--force", "-o", "existing.yaml", rawURL)
+
+		requireRuntimeExit(t, r)
+		if hits.Load() != 1 {
+			t.Fatalf("下载完成后写临时文件才应失败，请求次数 = %d, want 1", hits.Load())
+		}
+		requireFileBytes(t, target, original)
+		requireFileMode(t, target, 0o644)
+		requireDirNames(t, dir, "existing.yaml")
+	})
+}
+
+func TestFetchForceReplacesSymlinkItself(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real.yaml")
+	original := []byte("real file must stay\n")
+	if err := os.WriteFile(realPath, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(realPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkName := "link.yaml"
+	linkPath := filepath.Join(dir, linkName)
+	createSymlinkOrSkip(t, realPath, linkPath)
+
+	body := "proxies:\n  - name: replacement\n"
+	srv, hits := newFetchBodyServer(t, http.StatusOK, body)
+	rawURL := srv.URL + "/sub?token=" + fetchTestToken
+	r := runCLI(t, dir, "fetch", "--force", "-o", linkName, rawURL)
+
+	if r.err != nil {
+		t.Fatalf("--force 替换符号链接应当成功: %v; stdout=%q stderr=%q", r.err, r.stdout, r.stderr)
+	}
+	if r.stdout != fetchContractFor(linkName) {
+		t.Fatalf("stdout = %q, want %q", r.stdout, fetchContractFor(linkName))
+	}
+	if r.stderr != "" {
+		t.Fatalf("成功时 stderr 应当为空: %q", r.stderr)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("请求次数 = %d, want 1", hits.Load())
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("目标应当存在: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("--force 应当替换符号链接本身，而不是保留链接")
+	}
+	requireFileContentAndMode(t, linkPath, []byte(body))
+	requireFileBytes(t, realPath, original)
+	requireFileMode(t, realPath, 0o644)
+	requireDirNames(t, dir, "link.yaml", "real.yaml")
+	requireNoLeak(t, "stdout", r.stdout, rawURL, fetchTestToken, "token=")
+	requireNoLeak(t, "stderr", r.stderr, rawURL, fetchTestToken, "token=")
 }
