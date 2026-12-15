@@ -33,19 +33,56 @@ type DownloadOptions struct {
 	MaxBytes int64
 }
 
+// downloadWording keeps each caller's established error text while the HTTP
+// behavior stays shared. The zero value is not valid.
+type downloadWording struct {
+	invalidURL    error
+	failurePrefix string
+	readFailure   error
+	limitLabel    string
+}
+
 var (
 	errInvalidDownloadURL = errors.New("下载链接无效")
 	errInvalidRedirect    = errors.New("重定向地址无效")
 	errHTTPSDowngrade     = errors.New("拒绝从 HTTPS 重定向到 HTTP")
 	errTooManyRedirects   = errors.New("重定向次数超过 10 次")
 	errRedirectRejected   = errors.New("重定向被拒绝")
+
+	fetchDownloadWording = downloadWording{
+		invalidURL:    errInvalidDownloadURL,
+		failurePrefix: "下载失败",
+		readFailure:   errors.New("读取响应失败"),
+		limitLabel:    "响应超过",
+	}
+
+	// Remote proxy-providers keep the warning and error wording they had before
+	// the shared downloader was introduced.
+	providerDownloadWording = downloadWording{
+		invalidURL:    errors.New("provider URL 无效"),
+		failurePrefix: "下载 provider 失败",
+		readFailure:   errors.New("读取 provider 响应失败"),
+		limitLabel:    "provider 超过",
+	}
 )
 
 // Download fetches rawURL using onehop's single download policy: GET only, a
-// fixed User-Agent, no retries, standard TLS verification, a bounded timeout,
-// a bounded response body and errors that never contain the URL. A redirect
-// from HTTPS to HTTP is refused before the downgraded request is sent.
+// fixed User-Agent, no application-level retries, standard TLS verification, a
+// bounded timeout, a bounded response body and errors that never contain the
+// URL. A redirect from HTTPS to HTTP is refused before the downgraded request
+// is sent.
+//
+// onehop itself never resends a request. The default Go transport is kept so
+// environment proxy settings keep working; that transport may transparently
+// replay an idempotent GET when a reused keep-alive connection fails before a
+// response arrives. Tests cover the application-level no-retry behavior.
 func Download(rawURL string, opts DownloadOptions) ([]byte, error) {
+	return download(rawURL, opts, fetchDownloadWording)
+}
+
+// download applies the shared HTTP policy and formats failures with the
+// caller's wording.
+func download(rawURL string, opts DownloadOptions, wording downloadWording) ([]byte, error) {
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxDownloadBytes
@@ -54,31 +91,28 @@ func Download(rawURL string, opts DownloadOptions) ([]byte, error) {
 	client := downloadClient(opts.HTTPClient)
 
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, errInvalidDownloadURL
-	}
-	if !isHTTPScheme(req.URL) || req.URL.Host == "" {
-		return nil, errInvalidDownloadURL
+	if err != nil || !isHTTPDownloadURL(req.URL) {
+		return nil, wording.invalidURL
 	}
 	// The User-Agent is fixed: no caller-provided headers are supported.
 	req.Header.Set("User-Agent", downloadUserAgent)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("下载失败: %s", scrubURLError(err))
+		return nil, fmt.Errorf("%s: %s", wording.failurePrefix, scrubURLError(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("下载失败: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("%s: HTTP %d", wording.failurePrefix, resp.StatusCode)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, errors.New("读取响应失败")
+		return nil, wording.readFailure
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, sizeLimitError(maxBytes)
+		return nil, sizeLimitError(wording, maxBytes)
 	}
 	return data, nil
 }
@@ -88,6 +122,9 @@ func Download(rawURL string, opts DownloadOptions) ([]byte, error) {
 // CheckRedirect, if any, still runs afterwards.
 func downloadClient(injected *http.Client) *http.Client {
 	client := &http.Client{Timeout: DefaultDownloadTimeout}
+	// Keep the standard transport so environment proxy settings keep working.
+	// It may transparently replay an idempotent GET on a failed reused
+	// connection; onehop itself never retries and tests cover that rule.
 	base := http.RoundTripper(http.DefaultTransport)
 	var previous func(req *http.Request, via []*http.Request) error
 
@@ -117,7 +154,7 @@ func downloadClient(injected *http.Client) *http.Client {
 				return errHTTPSDowngrade
 			}
 		}
-		if !isHTTPScheme(req.URL) || req.URL.Host == "" {
+		if !isHTTPDownloadURL(req.URL) {
 			return errInvalidRedirect
 		}
 		if previous != nil {
@@ -168,15 +205,27 @@ func isRedirectStatus(code int) bool {
 	return false
 }
 
-func isHTTPScheme(u *url.URL) bool {
+// IsDownloadURL reports whether raw is an absolute http or https URL with a
+// hostname. fetch's preflight validation and the downloader (initial URL and
+// redirects) all use this rule so they cannot drift apart.
+func IsDownloadURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	return err == nil && isHTTPDownloadURL(parsed)
+}
+
+func isHTTPDownloadURL(u *url.URL) bool {
+	return u != nil && isHTTPOrHTTPS(u) && u.Hostname() != ""
+}
+
+func isHTTPOrHTTPS(u *url.URL) bool {
 	return strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")
 }
 
-func sizeLimitError(maxBytes int64) error {
+func sizeLimitError(wording downloadWording, maxBytes int64) error {
 	if maxBytes >= 1<<20 && maxBytes%(1<<20) == 0 {
-		return fmt.Errorf("响应超过 %d MiB 上限", maxBytes>>20)
+		return fmt.Errorf("%s %d MiB 上限", wording.limitLabel, maxBytes>>20)
 	}
-	return fmt.Errorf("响应超过 %d 字节上限", maxBytes)
+	return fmt.Errorf("%s %d 字节上限", wording.limitLabel, maxBytes)
 }
 
 // scrubURLError strips every *url.Error wrapper, and with it the URL, from

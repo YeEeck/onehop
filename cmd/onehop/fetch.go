@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +13,7 @@ import (
 )
 
 const (
-	fetchTargetDisplay = "./subscription.yaml"
+	defaultFetchTarget = "./subscription.yaml"
 	fetchUsage         = "onehop fetch [-o <文件路径>] [--force] <订阅链接>"
 )
 
@@ -26,8 +25,8 @@ var errInvalidFetchURL = errors.New("订阅链接无效：必须显式带 http:/
 func cmdFetch(args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	output := fs.String("o", fetchTargetDisplay, "订阅保存路径")
-	fs.StringVar(output, "output", fetchTargetDisplay, "订阅保存路径")
+	output := fs.String("o", defaultFetchTarget, "订阅保存路径")
+	fs.StringVar(output, "output", defaultFetchTarget, "订阅保存路径")
 	force := fs.Bool("force", false, "覆盖已存在的目标")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -87,14 +86,7 @@ func cmdFetch(args []string) error {
 }
 
 func validateFetchURL(raw string) error {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return errInvalidFetchURL
-	}
-	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
-		return errInvalidFetchURL
-	}
-	if parsed.Hostname() == "" {
+	if !subscription.IsDownloadURL(raw) {
 		return errInvalidFetchURL
 	}
 	return nil
@@ -137,8 +129,7 @@ func checkFetchTarget(target string, force bool) error {
 // saveNewSubscription creates the target exclusively, so an existing entry is
 // never overwritten even if it appears between the preflight check and the
 // open. On any write, chmod or close failure the partial file is removed
-// again. The explicit Chmod keeps the final mode at 0600 regardless of the
-// process umask.
+// again.
 func saveNewSubscription(target string, data []byte) error {
 	file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -148,15 +139,27 @@ func saveNewSubscription(target string, data []byte) error {
 		return fmt.Errorf("保存订阅失败: %w", err)
 	}
 
-	keep := false
+	saved := false
 	defer func() {
-		if keep {
+		if saved {
 			return
 		}
 		_ = file.Close()
 		_ = os.Remove(target)
 	}()
 
+	if err := writeSubscriptionFile(file, data); err != nil {
+		return err
+	}
+	saved = true
+	return nil
+}
+
+// writeSubscriptionFile writes the complete content, keeps the final mode at
+// 0600 regardless of the process umask, and closes the file. Both the new-file
+// and the replace paths share these steps and their error messages; each caller
+// keeps its own creation, temp-file and cleanup rules.
+func writeSubscriptionFile(file *os.File, data []byte) error {
 	if _, err := file.Write(data); err != nil {
 		return fmt.Errorf("保存订阅失败: %w", err)
 	}
@@ -166,7 +169,6 @@ func saveNewSubscription(target string, data []byte) error {
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("保存订阅失败: %w", err)
 	}
-	keep = true
 	return nil
 }
 
@@ -191,14 +193,8 @@ func replaceSubscription(target string, data []byte) error {
 		_ = os.Remove(tmpPath)
 	}()
 
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("保存订阅失败: %w", err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		return fmt.Errorf("设置订阅文件权限失败: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("保存订阅失败: %w", err)
+	if err := writeSubscriptionFile(tmp, data); err != nil {
+		return err
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
 		return fmt.Errorf("替换目标 %s 失败: %w", target, err)

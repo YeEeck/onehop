@@ -186,7 +186,7 @@ func collectProvider(name string, provider proxyProvider, opts ParseOptions, vis
 		visited[key] = true
 		defer delete(visited, key)
 
-		data, err := Download(provider.URL, DownloadOptions{HTTPClient: opts.HTTPClient})
+		data, err := downloadProvider(provider.URL, opts.HTTPClient, DefaultMaxDownloadBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -195,6 +195,14 @@ func collectProvider(name string, provider proxyProvider, opts ParseOptions, vis
 	default:
 		return nil, nil, fmt.Errorf("不支持的 provider 类型 %q", provider.Type)
 	}
+}
+
+// downloadProvider fetches a remote proxy-provider with the shared HTTP policy
+// but the provider-specific wording. Production callers pass
+// DefaultMaxDownloadBytes; tests pass a smaller limit to exercise the over-limit
+// message without a 32 MiB transfer.
+func downloadProvider(rawURL string, client *http.Client, maxBytes int64) ([]byte, error) {
+	return download(rawURL, DownloadOptions{HTTPClient: client, MaxBytes: maxBytes}, providerDownloadWording)
 }
 
 func expandProviderData(data []byte, baseDir string, override map[string]any, opts ParseOptions, visited map[string]bool, depth int) ([]Node, []string, error) {

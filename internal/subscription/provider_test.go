@@ -1,10 +1,13 @@
 package subscription
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -255,6 +258,128 @@ func TestHTTPProviderAllowsHTTPToHTTPSRedirect(t *testing.T) {
 	}
 }
 
+func TestHTTPProviderFailureKeepsLegacyWording(t *testing.T) {
+	unauthorized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusUnauthorized)
+	}))
+	defer unauthorized.Close()
+
+	cases := []struct {
+		name string
+		url  string
+		want string
+	}{
+		{
+			name: "non-2xx",
+			url:  unauthorized.URL + "/sub?token=SECRET-TOKEN",
+			want: "proxy-providers[remote]: 下载 provider 失败: HTTP 401",
+		},
+		{
+			name: "malformed URL",
+			url:  `"://bad?token=SECRET-TOKEN"`,
+			want: "proxy-providers[remote]: provider URL 无效",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := "" +
+				"proxies:\n" +
+				"  - name: keep\n" +
+				"    type: ss\n" +
+				"    server: 198.51.100.14\n" +
+				"    port: 8388\n" +
+				"    cipher: aes-128-gcm\n" +
+				"    password: pw\n" +
+				"proxy-providers:\n" +
+				"  remote:\n" +
+				"    type: http\n" +
+				"    url: " + tc.url + "\n"
+			res, err := ParseBytes([]byte(doc), ParseOptions{FetchProviders: true})
+			if err != nil {
+				t.Fatalf("ParseBytes: %v", err)
+			}
+			requireProviderWarning(t, res.Warnings, tc.want)
+			for _, warning := range res.Warnings {
+				if strings.Contains(warning, "SECRET-TOKEN") || strings.Contains(warning, "token=") {
+					t.Fatalf("warning 泄漏了 token: %q", warning)
+				}
+			}
+		})
+	}
+}
+
+func TestHTTPProviderFollowsSharedRedirectCap(t *testing.T) {
+	providerBody := "" +
+		"proxies:\n" +
+		"  - name: arrived\n" +
+		"    type: ss\n" +
+		"    server: 198.51.100.15\n" +
+		"    port: 8388\n" +
+		"    cipher: aes-128-gcm\n" +
+		"    password: pw\n"
+
+	newRedirectServer := func(t *testing.T, redirects int) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+			if n < redirects {
+				http.Redirect(w, r, fmt.Sprintf("/hop?n=%d", n+1), http.StatusFound)
+				return
+			}
+			_, _ = io.WriteString(w, providerBody)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits
+	}
+
+	t.Run("10 redirects allowed", func(t *testing.T) {
+		srv, hits := newRedirectServer(t, 10)
+		doc := "proxy-providers:\n  remote:\n    type: http\n    url: " + srv.URL + "/hop?n=0\n"
+		res, err := ParseBytes([]byte(doc), ParseOptions{FetchProviders: true})
+		if err != nil {
+			t.Fatalf("ParseBytes: %v", err)
+		}
+		if len(res.Nodes) != 1 || res.Nodes[0].Name != "arrived" {
+			t.Fatalf("10 跳内的 provider 应当正常下载: %#v", res.Nodes)
+		}
+		if got := hits.Load(); got != 11 {
+			t.Fatalf("请求次数 = %d, want 11（初始请求 + 10 跳）", got)
+		}
+	})
+
+	t.Run("11th redirect rejected before target", func(t *testing.T) {
+		srv, hits := newRedirectServer(t, 11)
+		doc := "proxy-providers:\n  remote:\n    type: http\n    url: " + srv.URL + "/hop?n=0&token=SECRET-TOKEN\n"
+		res, err := ParseBytes([]byte(doc), ParseOptions{FetchProviders: true})
+		if err == nil {
+			t.Fatal("超过 10 跳重定向且没有其他节点时应当失败")
+		}
+		if got := hits.Load(); got != 11 {
+			t.Fatalf("请求次数 = %d, want 11（不应请求第 11 跳目标）", got)
+		}
+		requireProviderWarning(t, res.Warnings, "proxy-providers[remote]: 下载 provider 失败: 重定向次数超过 10 次")
+	})
+}
+
+func TestProviderDownloadOverLimitKeepsLegacyWording(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 1<<20+1))
+	}))
+	defer srv.Close()
+
+	_, err := downloadProvider(srv.URL+"/sub?token="+testDownloadToken, nil, 1<<20)
+	if err == nil {
+		t.Fatal("超过上限的 provider 响应应当失败")
+	}
+	if want := "provider 超过 1 MiB 上限"; err.Error() != want {
+		t.Fatalf("错误 = %q, want %q", err.Error(), want)
+	}
+	assertNoDownloadLeak(t, err, testDownloadToken, "token=", srv.URL)
+}
+
 func TestInlineProviderWithoutPayloadIsIgnored(t *testing.T) {
 	doc := `
 proxy-providers:
@@ -275,4 +400,14 @@ proxies:
 	if len(res.Nodes) != 1 || res.Nodes[0].Name != "keep" {
 		t.Fatalf("unexpected nodes: %#v", res.Nodes)
 	}
+}
+
+func requireProviderWarning(t *testing.T, warnings []string, want string) {
+	t.Helper()
+	for _, warning := range warnings {
+		if warning == want {
+			return
+		}
+	}
+	t.Fatalf("warnings 缺少 %q，实际: %#v", want, warnings)
 }

@@ -161,6 +161,7 @@ func TestDownloadRejectsInvalidURLWithoutEchoingIt(t *testing.T) {
 		"://bad?token=" + testDownloadToken,
 		"ftp://example.invalid/file?token=" + testDownloadToken,
 		"http://",
+		"http://:8080/sub?token=" + testDownloadToken,
 	} {
 		_, err := Download(rawURL, DownloadOptions{})
 		if err == nil {

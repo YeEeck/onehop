@@ -74,7 +74,7 @@ mihomo -d <dataDir> -f <dataDir>/runtime.yaml
 
 ## 用法
 
-`run`、`list`、`check` 只读取本地订阅；手里只有订阅链接时，先用 `onehop fetch` 下载成订阅，再把保存路径交给 `-c`。
+`run`、`list`、`check` 只接受通过 `-c` 指定的本地订阅；远程 `proxy-providers` 仍按各自现有规则下载并展开（`--no-provider` 可禁用）。手里只有订阅链接时，先用 `onehop fetch` 下载成订阅，再把保存路径交给 `-c`。
 
 ### `onehop fetch`
 
@@ -112,11 +112,11 @@ onehop fetch [-o <文件路径>] [--force] <订阅链接>
 
 **目标路径与覆盖。** 默认目标是当前工作目录的 `subscription.yaml`，成功输出显示为 `./subscription.yaml`。目标是目录（不论是否带 `--force`）、父目录不存在或父路径不是目录时直接失败，且不发起网络请求；未带 `--force` 时任何已存在的目标条目（普通文件、目录、符号链接）都按冲突处理，同样在任何请求发出前失败。下载、校验或保存失败都不会创建或留下未完成的目标，也不会修改已有目标。带 `--force` 时先完整下载并通过结构校验，再把内容写入目标同目录的临时文件、设置权限 `0600`、关闭，最后重命名替换目标；只有替换前所有步骤都成功才会替换，下载、校验、写入（含关闭）失败都会保留旧目标并清理临时文件。替换是原子的：读取者看到的要么是旧目标，要么是完整的新目标。`--force` 替换符号链接时只替换链接本身，不写链接指向的文件；未带 `--force` 时符号链接同样算冲突。`--force` 下目标尚不存在时直接创建。
 
-**下载边界。** 只使用 GET，固定发送 `User-Agent: clash.meta`，不支持自定义请求头；只接受 2xx，非 2xx 只报状态码，不回显响应体。整个请求（含重定向与读取响应体）20 秒超时，响应体超过 32 MiB 失败，不自动重试（超时、网络错误和 5xx 都不重试）。最多跟随 10 跳重定向，允许 HTTP→HTTPS、同协议和跨主机重定向，但拒绝 HTTPS→HTTP 降级，且不会请求降级目标。TLS 证书按标准校验，没有跳过校验的开关。沿用 Go 默认传输，因此环境中的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（及小写形式）等代理设置继续生效。订阅链接（含查询参数与用户信息）不会出现在 stdout、stderr、错误信息或警告中。
+**下载边界。** 只使用 GET，固定发送 `User-Agent: clash.meta`，不支持自定义请求头；只接受 2xx，非 2xx 只报状态码，不回显响应体。整个请求（含重定向与读取响应体）20 秒超时，响应体超过 32 MiB 失败。onehop 自己不做应用层重试：超时、网络错误和 5xx 都不会触发它重新发送请求。但 onehop 沿用 Go 默认传输（环境中的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 及小写形式等代理设置依赖它继续生效，因此不会关闭 keep-alive 或替换默认传输），Go 的标准传输在复用的 keep-alive 连接失败等情况下可能透明地重放幂等 GET；这不是 onehop 的应用层重试，测试也只验证应用层不重试。最多跟随 10 跳重定向，允许 HTTP→HTTPS、同协议和跨主机重定向，但拒绝 HTTPS→HTTP 降级，且不会请求降级目标。TLS 证书按标准校验，没有跳过校验的开关。订阅链接（含查询参数与用户信息）不会出现在 stdout、stderr、错误信息或警告中。
 
-**远程 provider 下载。** 现有 `proxy-providers` 的远程（`type: http` / `https`）下载也使用同一套规则：固定 `User-Agent: clash.meta`、20 秒超时、32 MiB 上限、不重试、最多 10 跳重定向、URL 脱敏，并且同样拒绝 HTTPS→HTTP 降级。**这是本次唯一有意改变的既有行为**：以前会继续跟随的 HTTPS→HTTP 降级重定向，现在会明确失败（失败发生在请求降级目标之前）；其余 provider 行为（下载失败时的 warning/错误语义、override、循环引用检测、provider URL 的 token 脱敏）保持不变。这里的 provider URL 是 `proxy-providers` 的下载地址，不是订阅链接。
+**远程 provider 下载。** 现有 `proxy-providers` 的远程（`type: http` / `https`）下载也使用同一套下载规则（固定 `User-Agent: clash.meta`、20 秒超时、32 MiB 上限、不做应用层重试、URL 脱敏，并同样拒绝 HTTPS→HTTP 降级）。对用户可见的既有行为有三处变化：一是以前会继续跟随的 HTTPS→HTTP 降级重定向，现在会明确失败（失败发生在请求降级目标之前）；二是重定向上限从 Go 默认的最多跟随 9 跳（第 10 跳前停止）改为显式的 10 跳；三是 provider 的 URL 现在与订阅链接共用同一套 http(s) + 主机名校验，不合格（如非 http(s) 或缺少主机名）时在发请求前按 `provider URL 无效` 失败，而旧实现中部分这类地址会到请求阶段才以传输错误失败。除此之外，provider 行为保持原样：下载失败仍按既有 provider 措辞成为 warning 或最终错误（如 `provider URL 无效`、`下载 provider 失败: HTTP 401`、`读取 provider 响应失败`、`provider 超过 32 MiB 上限`），override、循环引用检测、去重与 provider URL 的 token 脱敏都不变。这里的 provider URL 是 `proxy-providers` 的下载地址，不是订阅链接。
 
-**不提供。** 不自动更新或记住订阅链接，不批量下载，不从标准输入读取订阅链接，不把订阅链接作为 `run`/`list`/`check` 的输入（它们仍然只接受通过 `-c` 指定的本地订阅）；不支持自定义请求头或 User-Agent、跳过 TLS 校验（没有 `--insecure`）、可配置的超时/重试/大小上限；不提供 `--json` 或其他机器可读输出，不把响应写到 stdout；不转换 base64，不展开、下载、快照或改写 `proxy-providers`，不自动创建父目录。
+**不提供。** 不自动更新或记住订阅链接，不批量下载，不从标准输入读取订阅链接，不把订阅链接作为 `run`/`list`/`check` 的输入（它们仍然只接受通过 `-c` 指定的本地订阅）；不支持自定义请求头或 User-Agent、跳过 TLS 校验（没有 `--insecure`）、可配置的超时/重试/大小上限；不提供 `--json` 或其他机器可读输出，不把响应写到 stdout；不转换 base64，`fetch` 本身不展开、下载、快照或改写 `proxy-providers`（`run`/`list`/`check` 仍会按各自规则下载并展开远程 provider），不自动创建父目录。
 
 ### `onehop list`
 
@@ -268,7 +268,7 @@ onehop run -c ./airport.yaml
 - `--listen` 只要不是回环地址（`0.0.0.0`、具体网卡 IP、`::`），就必须显式给 `--allow-lan`，否则直接拒绝启动。这条不只是防手滑：mihomo 在 `allow-lan` 关闭时会忽略 `bind-address` 强行绑 `127.0.0.1`，不拦的话界面会显示一个实际没在监听的地址。
 - controller API 只在 `127.0.0.1` 上、带随机 secret，不对外。
 - 日志与终端输出都不打印节点密码、UUID、订阅 token；`fetch` 的订阅链接（含查询参数与用户信息）和远程 provider 的 URL（含 token）都不会出现在 stdout、stderr 或错误信息里。
-- `fetch` 与远程 provider 下载共用同一套边界：固定 `User-Agent: clash.meta`、标准 TLS 校验（没有跳过校验的开关）、20 秒超时、32 MiB 上限、不自动重试、最多 10 跳重定向，并拒绝 HTTPS→HTTP 降级；不支持自定义请求头。
+- `fetch` 与远程 provider 下载共用同一套边界：固定 `User-Agent: clash.meta`、标准 TLS 校验（没有跳过校验的开关）、20 秒超时、32 MiB 上限、不做应用层重试（Go 标准传输对幂等 GET 的透明重放见上文“下载边界”）、最多 10 跳重定向，并拒绝 HTTPS→HTTP 降级；不支持自定义请求头。
 - 退出时会发 `SIGTERM` 给整个进程组，超时再 `SIGKILL`；`SIGHUP`（比如 SSH 断线）也会触发停止，不留孤儿进程。
 
 ## 实现要点
@@ -291,7 +291,7 @@ make integration     # 需要真实 mihomo
 
 - YAML 解析、provider（inline / file / http）、override、重名、循环引用、token 不外泄
 - 订阅下载：`fetch` 的参数与退出码、结构校验的接受/拒绝、原样保存与 `0600` 权限、默认路径与 `-o`、冲突检查先于网络请求、`--force` 原子替换与失败保留旧目标、符号链接语义、成功输出、URL 与响应正文不外泄
-- 共享下载边界：固定 UA `clash.meta`、2xx 判定、32 MiB 上限、超时、不重试、10 跳重定向上限、HTTP→HTTPS 放行、HTTPS→HTTP 降级拒绝（不请求降级目标）、TLS 校验、错误不含 URL；远程 provider 同样拒绝降级，override/循环引用/token 脱敏不回归
+- 共享下载边界：固定 UA `clash.meta`、2xx 判定、32 MiB 上限、超时、应用层不重试、10 跳重定向上限、HTTP→HTTPS 放行、HTTPS→HTTP 降级拒绝（不请求降级目标）、TLS 校验、错误不含 URL；远程 provider 同样拒绝降级并使用共享的 10 跳重定向上限，保留既有错误措辞（`下载 provider 失败`、`provider URL 无效`、`provider 超过 … MiB 上限`），override/循环引用/token 脱敏不回归
 - 最小配置生成：只有 `MATCH,PROXY`、选中节点排第一、订阅端口被覆盖、协议字段原样保留
 - TUI：渲染、搜索、光标、Enter/启动/切换、`q` 停内核、`--keep` 不停内核
 - 会话状态机：启动/切换/停止/重启、运行配置清理
@@ -300,7 +300,7 @@ make integration     # 需要真实 mihomo
 
 ## 非目标
 
-v1 不做：规则引擎、TUN、systemd 服务、多节点同时运行、订阅自动更新、GUI。`fetch` 也不做：base64 或其他通用订阅格式转换、批量下载、从标准输入读取订阅链接、自定义请求头或 User-Agent、跳过 TLS 校验、`--json` 等机器可读输出；`run`/`list`/`check` 仍只接受通过 `-c` 指定的本地订阅，不会直接下载订阅链接，也不展开或改写 `proxy-providers`。
+v1 不做：规则引擎、TUN、systemd 服务、多节点同时运行、订阅自动更新、GUI。`fetch` 也不做：base64 或其他通用订阅格式转换、批量下载、从标准输入读取订阅链接、自定义请求头或 User-Agent、跳过 TLS 校验、`--json` 等机器可读输出；`fetch` 本身不展开、下载或改写 `proxy-providers`。`run`/`list`/`check` 仍只接受通过 `-c` 指定的本地订阅，不会直接下载订阅链接（远程 `proxy-providers` 仍按各自现有规则下载并展开）。
 
 ## 与交接文档的一处偏离
 
