@@ -60,6 +60,8 @@ func dispatch(args []string) error {
 		return cmdList(rest)
 	case "check":
 		return cmdCheck(rest)
+	case "fetch":
+		return cmdFetch(rest)
 	case "version", "-v", "--version":
 		fmt.Printf("onehop %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return nil
@@ -82,6 +84,7 @@ const usageText = "onehop — 从 mihomo/Clash 订阅里挑一个节点，在本
 	"  onehop run    -c <订阅.yaml> [-p 7890] [选项]   全屏选择节点并启动代理\n" +
 	"  onehop list   -c <订阅.yaml> [--json]           列出解析到的全部节点\n" +
 	"  onehop check  -c <订阅.yaml>                    只解析、不启动\n" +
+	"  onehop fetch  <订阅链接>                        下载订阅到 ./subscription.yaml\n" +
 	"  onehop version                                  显示版本\n\n" +
 	"run 选项:\n" +
 	"  -c, --config <path>      订阅 YAML 文件（必填）\n" +
@@ -100,7 +103,13 @@ const usageText = "onehop — 从 mihomo/Clash 订阅里挑一个节点，在本
 	"      --json               输出 JSON\n" +
 	"      --no-provider        不下载 http(s) proxy-providers\n" +
 	"      --max-depth <n>      proxy-providers 递归深度（默认 4）\n\n" +
+	"fetch 说明:\n" +
+	"  只接受一个显式带 http:// 或 https:// 的订阅链接\n" +
+	"  只接受 mihomo/Clash YAML 订阅（YAML 映射，且 proxies 为非空列表或 proxy-providers 为非空映射）\n" +
+	"  原样保存为 ./subscription.yaml（权限 0600），不覆盖已有文件，不自动执行 check 或 run\n" +
+	"  成功后打印保存路径与下一步命令提示\n\n" +
 	"示例:\n" +
+	"  onehop fetch https://example.com/subscription\n" +
 	"  onehop list -c ./airport.yaml\n" +
 	"  onehop run  -c ./airport.yaml -p 7890\n"
 
