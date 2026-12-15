@@ -4,6 +4,16 @@ onehop 从一份完整的 mihomo / Clash 订阅里挑出一个节点，在本机
 
 ## Language
 
+### 订阅
+
+**订阅**：
+一份完整的 mihomo/Clash YAML 文档，onehop 从中读取节点；它不同于 onehop 为内核生成的运行配置，其中的 rules、proxy-groups 等不属于 onehop 的节点模型。
+_Avoid_: 配置文件、订阅配置
+
+**订阅链接**：
+指向一份完整订阅的 HTTP(S) URL。它是订阅的来源，不是订阅本身，也不同于只提供部分节点的 proxy-provider URL。
+_Avoid_: 机场链接、订阅地址、provider URL
+
 ### 基础
 
 **节点**：
