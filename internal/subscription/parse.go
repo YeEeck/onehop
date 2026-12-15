@@ -3,22 +3,16 @@ package subscription
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
-const (
-	defaultMaxDepth  = 4
-	maxProviderBytes = 32 << 20
-)
+const defaultMaxDepth = 4
 
 // ParseOptions controls how a subscription and its providers are read.
 type ParseOptions struct {
@@ -30,7 +24,8 @@ type ParseOptions struct {
 	// those providers are reported as a warning and skipped.
 	FetchProviders bool
 
-	// HTTPClient is used for proxy-provider downloads.
+	// HTTPClient overrides the client used for proxy-provider downloads. The
+	// shared download policy is still applied.
 	HTTPClient *http.Client
 
 	// MaxDepth bounds recursive proxy-provider expansion.
@@ -42,13 +37,6 @@ func (o ParseOptions) withDefaults() ParseOptions {
 		o.MaxDepth = defaultMaxDepth
 	}
 	return o
-}
-
-func (o ParseOptions) client() *http.Client {
-	if o.HTTPClient != nil {
-		return o.HTTPClient
-	}
-	return &http.Client{Timeout: 20 * time.Second}
 }
 
 // LoadFile reads a subscription from disk and flattens it into nodes.
@@ -198,7 +186,7 @@ func collectProvider(name string, provider proxyProvider, opts ParseOptions, vis
 		visited[key] = true
 		defer delete(visited, key)
 
-		data, err := fetchProvider(provider.URL, opts.client())
+		data, err := Download(provider.URL, DownloadOptions{HTTPClient: opts.HTTPClient})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -366,44 +354,4 @@ func looseInt(value any) int {
 	default:
 		return 0
 	}
-}
-
-// fetchProvider downloads a proxy-provider. Errors never carry the URL: airport
-// provider URLs routinely embed a subscription token, and that must not reach
-// stderr or a log file.
-func fetchProvider(rawURL string, client *http.Client) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, errors.New("provider URL 无效")
-	}
-	// Some airports serve different content based on the client string.
-	req.Header.Set("User-Agent", "clash.meta")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("下载 provider 失败: %s", scrubURLError(err))
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("下载 provider 失败: HTTP %d", resp.StatusCode)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderBytes+1))
-	if err != nil {
-		return nil, errors.New("读取 provider 响应失败")
-	}
-	if len(data) > maxProviderBytes {
-		return nil, fmt.Errorf("provider 超过 %d MiB 上限", maxProviderBytes>>20)
-	}
-	return data, nil
-}
-
-// scrubURLError strips the URL out of transport errors so tokens stay private.
-func scrubURLError(err error) string {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err.Error()
-	}
-	return "网络错误"
 }
