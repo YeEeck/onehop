@@ -49,6 +49,10 @@ type Session struct {
 	// running core, if any. It lives here so stopping or replacing the core
 	// silences the old stream even if the UI is slow to cancel its side.
 	trafficCancel context.CancelFunc
+	// trafficWait is the wait seam for the 实时流量 reconnect backoff.
+	// Production waits on real time; tests replace it so no test sleeps for
+	// seconds. It is unexported and never part of the public interface.
+	trafficWait trafficWait
 }
 
 // NewSession validates options and returns an idle session.
@@ -75,6 +79,7 @@ func NewSession(opts Options) (*Session, error) {
 		relayTarget:  opts.RelayTarget,
 		relayTimeout: opts.RelayTimeout,
 		selected:     opts.Spec.Selected,
+		trafficWait:  realTrafficWait{},
 	}, nil
 }
 

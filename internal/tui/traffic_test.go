@@ -211,6 +211,50 @@ func TestTrafficLineStaysAfterTheObservationStreamCloses(t *testing.T) {
 	}
 }
 
+func TestTrafficLineClearsAStalledStateWhenANewSampleArrives(t *testing.T) {
+	cases := []struct {
+		name    string
+		stalled core.TrafficUpdate
+		want    string
+	}{
+		{
+			"采样中断",
+			core.TrafficUpdate{State: core.TrafficInterrupted, Sample: liveTrafficSample()},
+			"流量  ↑ 1.5 KiB/s  ↓ 2.0 MiB/s  ·  累计 ↑ 3.0 MiB  ↓ 4.0 GiB · 采样中断",
+		},
+		{
+			"不可用",
+			core.TrafficUpdate{State: core.TrafficUnavailable},
+			"流量  不可用",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &fakeSession{nodes: testNodes()}
+			m := newTestModel(t, session, false)
+			read := startCore(t, m)
+			read = feedTraffic(t, m, session, read, tc.stalled)
+			if line := trafficLine(t, m); line != tc.want {
+				t.Fatalf("重连前的流量行 = %q, want %q", line, tc.want)
+			}
+
+			// The session hands over the new sample on the same observation. No
+			// key is pressed: the stalled state and its mark simply disappear.
+			feedTraffic(t, m, session, read, core.TrafficUpdate{
+				State:  core.TrafficLive,
+				Sample: liveTrafficSample(),
+			})
+			const live = "流量  ↑ 1.5 KiB/s  ↓ 2.0 MiB/s  ·  累计 ↑ 3.0 MiB  ↓ 4.0 GiB"
+			if line := trafficLine(t, m); line != live {
+				t.Fatalf("恢复后的流量行 = %q, want %q", line, live)
+			}
+			if session.trafficCtxs[0].Err() != nil {
+				t.Fatal("恢复样本到来后仍应继续观察")
+			}
+		})
+	}
+}
+
 func TestTrafficFormattingUnits(t *testing.T) {
 	rateCases := []struct {
 		bytes uint64

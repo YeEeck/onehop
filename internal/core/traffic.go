@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"time"
 
 	"onehop/internal/backend"
 )
@@ -42,6 +43,47 @@ type TrafficUpdate struct {
 	Sample TrafficSample
 }
 
+// trafficRetryInitial is the pause before reconnecting after a failed
+// 实时流量 stream. Production backs off from here up to trafficRetryMax; a new
+// sample puts the wait back to this first step.
+const trafficRetryInitial = time.Second
+
+// trafficRetryMax is the longest pause between 实时流量 reconnect attempts.
+const trafficRetryMax = 10 * time.Second
+
+// nextTrafficBackoff doubles the pause after another failed 实时流量 stream,
+// capped at trafficRetryMax. Starting from trafficRetryInitial the waits are
+// 1s, 2s, 4s, 8s, then 10s for every later failure.
+func nextTrafficBackoff(backoff time.Duration) time.Duration {
+	if doubled := backoff * 2; doubled < trafficRetryMax {
+		return doubled
+	}
+	return trafficRetryMax
+}
+
+// trafficWait is the wait seam for the 实时流量 reconnect backoff. Production
+// waits on real time; tests fire the wait by hand so no test sleeps for
+// seconds. It lives on Session and is never part of the public interface.
+type trafficWait interface {
+	// Wait blocks until d has passed or ctx ends, and reports whether the wait
+	// completed. A cancelled wait must return false promptly.
+	Wait(ctx context.Context, d time.Duration) bool
+}
+
+// realTrafficWait is the production wait.
+type realTrafficWait struct{}
+
+func (realTrafficWait) Wait(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // WatchTraffic starts observing the running core's 实时流量 and returns a
 // channel of states. It returns at once; cancelling ctx stops the observation
 // and closes the channel.
@@ -53,8 +95,10 @@ type TrafficUpdate struct {
 // entering 等待.
 //
 // A stream that ends before any sample produces 不可用; one that ends after a
-// sample produces 采样中断 carrying the last sample. The observation ends with
-// the stream; deciding to open another one is the caller's concern.
+// sample produces 采样中断 carrying the last sample. While the observation is
+// still wanted it reconnects on its own, keeping 不可用 or 采样中断 on screen
+// until a new sample silently turns the reading 实时 again. The channel stays
+// open until the observation ends; the backend's 不支持 is never retried.
 func (s *Session) WatchTraffic(ctx context.Context) <-chan TrafficUpdate {
 	updates := make(chan TrafficUpdate)
 
@@ -65,6 +109,10 @@ func (s *Session) WatchTraffic(ctx context.Context) <-chan TrafficUpdate {
 		s.mu.Unlock()
 		close(updates)
 		return updates
+	}
+	wait := s.trafficWait
+	if wait == nil {
+		wait = realTrafficWait{}
 	}
 	observed, cancel := context.WithCancel(ctx)
 	s.trafficCancel = cancel
@@ -83,22 +131,49 @@ func (s *Session) WatchTraffic(ctx context.Context) <-chan TrafficUpdate {
 			return
 		}
 
-		var last backend.TrafficSample
-		seen := false
-		_ = traffic.WatchTraffic(observed, func(sample backend.TrafficSample) {
-			last = sample
-			seen = true
-			sendTrafficUpdate(observed, updates, TrafficUpdate{State: TrafficLive, Sample: sample})
-		})
-		if observed.Err() != nil {
-			// Cancelled observations say nothing; the reader is already gone or
-			// a newer observation has taken over.
-			return
-		}
-		if seen {
-			sendTrafficUpdate(observed, updates, TrafficUpdate{State: TrafficInterrupted, Sample: last})
-		} else {
-			sendTrafficUpdate(observed, updates, TrafficUpdate{State: TrafficUnavailable})
+		var (
+			last    backend.TrafficSample
+			seen    bool
+			state   = TrafficWaiting
+			backoff = trafficRetryInitial
+		)
+		for {
+			_ = traffic.WatchTraffic(observed, func(sample backend.TrafficSample) {
+				last = sample
+				seen = true
+				// A fresh sample proves the core is answering again, so a later
+				// failure starts the backoff from its first step.
+				backoff = trafficRetryInitial
+				if sendTrafficUpdate(observed, updates, TrafficUpdate{State: TrafficLive, Sample: sample}) {
+					state = TrafficLive
+				}
+			})
+			if observed.Err() != nil {
+				// Cancelled observations say nothing; the reader is already gone
+				// or a newer observation has taken over.
+				return
+			}
+
+			switch {
+			case seen && state != TrafficInterrupted:
+				if !sendTrafficUpdate(observed, updates, TrafficUpdate{State: TrafficInterrupted, Sample: last}) {
+					return
+				}
+				state = TrafficInterrupted
+			case !seen && state != TrafficUnavailable:
+				if !sendTrafficUpdate(observed, updates, TrafficUpdate{State: TrafficUnavailable}) {
+					return
+				}
+				state = TrafficUnavailable
+			}
+
+			if !wait.Wait(observed, backoff) {
+				return
+			}
+			if observed.Err() != nil {
+				return
+			}
+			backoff = nextTrafficBackoff(backoff)
 		}
 	}()
 	return updates
