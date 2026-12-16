@@ -50,6 +50,21 @@ func trafficClient() *http.Client {
 	return &http.Client{}
 }
 
+// trafficResponse is the outcome of the request that opens a /traffic stream.
+type trafficResponse struct {
+	resp *http.Response
+	err  error
+}
+
+// discardTrafficResponse consumes the outcome of an abandoned request and
+// closes its body. Its context was just cancelled, so Do returns promptly;
+// draining it here keeps the request goroutine from outliving watchTraffic.
+func discardTrafficResponse(responses <-chan trafficResponse) {
+	if got := <-responses; got.resp != nil {
+		got.resp.Body.Close()
+	}
+}
+
 // watchTraffic streams the core's 实时流量 samples and hands each one to emit.
 //
 // It speaks the same plain HTTP chunked stream as the WebSocket endpoint, one
@@ -58,7 +73,10 @@ func trafficClient() *http.Client {
 // the context is cancelled, or three seconds pass without a new sample. Parsing
 // happens here so no protocol detail crosses the backend seam.
 func (c *controller) watchTraffic(ctx context.Context, emit func(backend.TrafficSample)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/traffic", nil)
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, c.baseURL+"/traffic", nil)
 	if err != nil {
 		return err
 	}
@@ -66,9 +84,34 @@ func (c *controller) watchTraffic(ctx context.Context, emit func(backend.Traffic
 		req.Header.Set("Authorization", "Bearer "+c.secret)
 	}
 
-	resp, err := trafficClient().Do(req)
-	if err != nil {
-		return err
+	clock := c.clock
+	// The silence window covers the whole read, starting with the wait for the
+	// response headers: a control API that accepts the connection but never
+	// answers is as silent as one that stops sending samples. The request runs
+	// on its own goroutine so the window can win while Do is still blocked.
+	silence := clock.After(trafficSilence)
+
+	responses := make(chan trafficResponse, 1)
+	go func() {
+		resp, err := trafficClient().Do(req)
+		responses <- trafficResponse{resp: resp, err: err}
+	}()
+
+	var resp *http.Response
+	select {
+	case <-ctx.Done():
+		cancel()
+		discardTrafficResponse(responses)
+		return ctx.Err()
+	case <-silence:
+		cancel()
+		discardTrafficResponse(responses)
+		return errTrafficSilence
+	case got := <-responses:
+		if got.err != nil {
+			return got.err
+		}
+		resp = got.resp
 	}
 	defer resp.Body.Close()
 
@@ -102,11 +145,6 @@ func (c *controller) watchTraffic(ctx context.Context, emit func(backend.Traffic
 		}
 	}()
 
-	clock := c.clock
-	if clock == nil {
-		clock = realTrafficClock{}
-	}
-	silence := clock.After(trafficSilence)
 	for {
 		select {
 		case <-ctx.Done():
@@ -168,12 +206,10 @@ func parseTrafficSample(line string) (backend.TrafficSample, error) {
 		DownRate: uint64(*payload.Down),
 	}
 	if payload.UpTotal != nil {
-		sample.UpTotal = uint64(*payload.UpTotal)
-		sample.HasUpTotal = true
+		sample.UpTotal = backend.TrafficTotal{Bytes: uint64(*payload.UpTotal), Reported: true}
 	}
 	if payload.DownTotal != nil {
-		sample.DownTotal = uint64(*payload.DownTotal)
-		sample.HasDownTotal = true
+		sample.DownTotal = backend.TrafficTotal{Bytes: uint64(*payload.DownTotal), Reported: true}
 	}
 	return sample, nil
 }

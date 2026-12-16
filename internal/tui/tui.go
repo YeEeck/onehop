@@ -355,17 +355,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case startedMsg:
 		m.busy = false
 		m.state = m.session.State()
-		if msg.err != nil {
-			m.stopTraffic()
-			m.fail(msg.err.Error())
-			return m, nil
-		}
-		// A new core has measured nothing through any node yet; the handshake
-		// numbers stay, because they never involved a core.
-		m.clearRelay()
-		m.failing = false
-		m.status = fmt.Sprintf("已启动: %s（%s）", msg.node, m.state.ProxyAddr)
-		return m, m.startTraffic()
+		return m, m.finishCoreStart(msg.err, "", fmt.Sprintf("已启动: %s（%s）", msg.node, m.state.ProxyAddr))
 
 	case switchedMsg:
 		m.busy = false
@@ -405,17 +395,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// A restart replaces the core, so a batch aimed at the old one is
 		// measuring something that no longer exists.
 		m.cancelMeasure()
-		// A new core starts its 实时流量 from zero, so the old reading is gone
-		// before the new observation sends its first state.
-		m.stopTraffic()
-		if msg.err != nil {
-			m.fail("重启失败: " + msg.err.Error())
-			return m, nil
-		}
-		m.clearRelay()
-		m.failing = false
-		m.status = fmt.Sprintf("已重启: %s", msg.node)
-		return m, m.startTraffic()
+		return m, m.finishCoreStart(msg.err, "重启失败", fmt.Sprintf("已重启: %s", msg.node))
 
 	case measuredMsg:
 		return m.handleMeasured(msg)
@@ -578,6 +558,10 @@ func (m *model) toggle() (tea.Model, tea.Cmd) {
 	if m.session.Running() {
 		m.busy = true
 		m.status = "正在停止…"
+		// The reading belongs to the core being stopped: it goes as soon as the
+		// stop begins, not when the stop answers. A failed stop leaves no core
+		// behind either, so the old reading must not come back later.
+		m.stopTraffic()
 		return m, m.stopCmd()
 	}
 	node, ok := m.current()
@@ -607,6 +591,9 @@ func (m *model) restart() (tea.Model, tea.Cmd) {
 	}
 	m.busy = true
 	m.status = "正在重启 → " + node
+	// A restart replaces the core, so the old reading goes as soon as the
+	// restart begins and cannot come back if it fails.
+	m.stopTraffic()
 	return m, m.restartCmd(node)
 }
 
@@ -751,6 +738,30 @@ func (m *model) cancelMeasure() {
 	m.batch = nil
 	m.measuring = make(map[string]bool)
 	m.applyFilter()
+}
+
+// finishCoreStart settles what a start or restart result means for the parts
+// of the screen that belong to the core. A failure drops the old 实时流量
+// reading and shows the error; a success clears the previous core's 经节点
+// results (the handshake numbers stay, because they never involved a core),
+// forgets the error, announces the new core and begins observing its 实时流量.
+// failureLabel names the operation in the error line when it needs one.
+func (m *model) finishCoreStart(err error, failureLabel, successStatus string) tea.Cmd {
+	if err != nil {
+		m.stopTraffic()
+		if failureLabel == "" {
+			m.fail(err.Error())
+		} else {
+			m.fail(failureLabel + ": " + err.Error())
+		}
+		return nil
+	}
+	m.clearRelay()
+	m.failing = false
+	m.status = successStatus
+	// A new core starts its 实时流量 from zero; startTraffic clears the old
+	// reading before the new observation sends its first state.
+	return m.startTraffic()
 }
 
 // clearRelay forgets every 经节点 result, keeping the handshake numbers: a core

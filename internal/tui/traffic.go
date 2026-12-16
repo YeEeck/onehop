@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"math"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -14,6 +15,15 @@ import (
 // trafficUnits are the 1024-step units a 流量速率 or 累计流量 reading is drawn
 // in. The last one covers every value a uint64 of bytes can hold.
 var trafficUnits = []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
+
+// trafficKind says whether a reading is a 流量速率 (bytes per second) or a
+// 累计流量 (bytes). It decides the unit suffix and nothing else.
+type trafficKind uint8
+
+const (
+	trafficRate trafficKind = iota
+	trafficTotal
+)
 
 // trafficObs is one 实时流量 observation: the update stream still to read and
 // the cancel that stops it. Its id lets an update prove which observation it
@@ -79,7 +89,10 @@ func nextTrafficCmd(obs *trafficObs) tea.Cmd {
 // and the list. An empty string keeps that gap blank: no core, a width that
 // cannot hold even the shortest form, or no observation yet.
 func (m *model) renderTraffic() string {
-	if m.traffic == nil {
+	// The reading only describes a running core. Clearing it when a stop or
+	// restart begins is the primary rule; this also keeps a reading from
+	// outliving a core the session reports as gone.
+	if m.traffic == nil || !m.state.Running {
 		return ""
 	}
 	text, style := trafficText(*m.traffic, m.width)
@@ -121,15 +134,17 @@ func trafficText(update core.TrafficUpdate, width int) (string, lipgloss.Style) 
 // back to the bare mark when neither the complete line nor the rates fit.
 func trafficReadingText(update core.TrafficUpdate, width int) string {
 	sample := update.Sample
-	rates := fmt.Sprintf("流量  ↑ %s  ↓ %s", formatTrafficRate(sample.UpRate), formatTrafficRate(sample.DownRate))
+	rates := fmt.Sprintf("流量  ↑ %s  ↓ %s",
+		formatTrafficValue(sample.UpRate, trafficRate),
+		formatTrafficValue(sample.DownRate, trafficRate))
 
 	upTotal := unmeasuredMark
-	if sample.HasUpTotal {
-		upTotal = formatTrafficTotal(sample.UpTotal)
+	if sample.UpTotal.Reported {
+		upTotal = formatTrafficValue(sample.UpTotal.Bytes, trafficTotal)
 	}
 	downTotal := unmeasuredMark
-	if sample.HasDownTotal {
-		downTotal = formatTrafficTotal(sample.DownTotal)
+	if sample.DownTotal.Reported {
+		downTotal = formatTrafficValue(sample.DownTotal.Bytes, trafficTotal)
 	}
 	totals := fmt.Sprintf("累计 ↑ %s  ↓ %s", upTotal, downTotal)
 
@@ -161,29 +176,27 @@ func fitTraffic(text string, width int) string {
 	return text
 }
 
-// formatTrafficRate renders a 流量速率: bytes per second with the same 1024
-// steps as the totals, one decimal once a unit is attached and none for pure
-// bytes. It is never converted to bit/s.
-func formatTrafficRate(bytes uint64) string {
-	return formatTrafficValue(bytes, true)
-}
-
-// formatTrafficTotal renders a 累计流量 value in bytes.
-func formatTrafficTotal(bytes uint64) string {
-	return formatTrafficValue(bytes, false)
-}
-
-// formatTrafficValue applies the shared 1024-step formatting.
-func formatTrafficValue(bytes uint64, perSecond bool) string {
+// formatTrafficValue renders a 实时流量 number with the shared 1024 steps: one
+// decimal once a unit is attached and none for pure bytes. kind decides
+// whether the unit is a 流量速率 (per second) or a 累计流量. It is never
+// converted to bit/s.
+func formatTrafficValue(bytes uint64, kind trafficKind) string {
 	value := float64(bytes)
 	unit := 0
 	for value >= 1024 && unit < len(trafficUnits)-1 {
 		value /= 1024
 		unit++
 	}
+	// A value just below a unit boundary can round up to 1024.0 at the one
+	// decimal it is drawn with. Carry it into the next unit instead of showing
+	// a reading that looks like it never stepped by 1024.
+	if unit > 0 && unit < len(trafficUnits)-1 && math.Round(value*10) >= 1024*10 {
+		value /= 1024
+		unit++
+	}
 
 	name := trafficUnits[unit]
-	if perSecond {
+	if kind == trafficRate {
 		name += "/s"
 	}
 	if unit == 0 {

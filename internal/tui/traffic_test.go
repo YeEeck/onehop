@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -57,8 +58,8 @@ func feedTraffic(t *testing.T, m *model, session *fakeSession, read tea.Cmd, upd
 func liveTrafficSample() core.TrafficSample {
 	return core.TrafficSample{
 		UpRate: 1536, DownRate: 2 * 1024 * 1024,
-		UpTotal: 3 * 1024 * 1024, DownTotal: 4 * 1024 * 1024 * 1024,
-		HasUpTotal: true, HasDownTotal: true,
+		UpTotal:   core.TrafficTotal{Bytes: 3 * 1024 * 1024, Reported: true},
+		DownTotal: core.TrafficTotal{Bytes: 4 * 1024 * 1024 * 1024, Reported: true},
 	}
 }
 
@@ -153,7 +154,7 @@ func TestTrafficLineShowsEveryState(t *testing.T) {
 				State: core.TrafficLive,
 				Sample: core.TrafficSample{
 					UpRate: 1024, DownRate: 512,
-					UpTotal: 0, HasUpTotal: true,
+					UpTotal: core.TrafficTotal{Reported: true},
 				},
 			},
 			"流量  ↑ 1.0 KiB/s  ↓ 512 B/s  ·  累计 ↑ 0 B  ↓ —",
@@ -265,15 +266,21 @@ func TestTrafficFormattingUnits(t *testing.T) {
 		{1023, "1023 B/s"},
 		{1024, "1.0 KiB/s"},
 		{1536, "1.5 KiB/s"},
+		{1024*1024 - 1, "1.0 MiB/s"},
 		{1024 * 1024, "1.0 MiB/s"},
+		{1024*1024*1024 - 1, "1.0 GiB/s"},
 		{1024 * 1024 * 1024, "1.0 GiB/s"},
+		{1024*1024*1024*1024 - 1, "1.0 TiB/s"},
 		{1024 * 1024 * 1024 * 1024, "1.0 TiB/s"},
+		{1024*1024*1024*1024*1024 - 1, "1.0 PiB/s"},
+		{1024 * 1024 * 1024 * 1024 * 1024, "1.0 PiB/s"},
+		{1024*1024*1024*1024*1024*1024 - 1, "1.0 EiB/s"},
 		{1024 * 1024 * 1024 * 1024 * 1024 * 1024, "1.0 EiB/s"},
 		{math.MaxUint64, "16.0 EiB/s"},
 	}
 	for _, tc := range rateCases {
-		if got := formatTrafficRate(tc.bytes); got != tc.want {
-			t.Errorf("formatTrafficRate(%d) = %q, want %q", tc.bytes, got, tc.want)
+		if got := formatTrafficValue(tc.bytes, trafficRate); got != tc.want {
+			t.Errorf("流量速率(%d) = %q, want %q", tc.bytes, got, tc.want)
 		}
 	}
 
@@ -286,15 +293,21 @@ func TestTrafficFormattingUnits(t *testing.T) {
 		{1023, "1023 B"},
 		{1024, "1.0 KiB"},
 		{1536, "1.5 KiB"},
+		{1024*1024 - 1, "1.0 MiB"},
 		{1024 * 1024, "1.0 MiB"},
+		{1024*1024*1024 - 1, "1.0 GiB"},
 		{1024 * 1024 * 1024, "1.0 GiB"},
+		{1024*1024*1024*1024 - 1, "1.0 TiB"},
 		{1024 * 1024 * 1024 * 1024, "1.0 TiB"},
+		{1024*1024*1024*1024*1024 - 1, "1.0 PiB"},
+		{1024 * 1024 * 1024 * 1024 * 1024, "1.0 PiB"},
+		{1024*1024*1024*1024*1024*1024 - 1, "1.0 EiB"},
 		{1024 * 1024 * 1024 * 1024 * 1024 * 1024, "1.0 EiB"},
 		{math.MaxUint64, "16.0 EiB"},
 	}
 	for _, tc := range totalCases {
-		if got := formatTrafficTotal(tc.bytes); got != tc.want {
-			t.Errorf("formatTrafficTotal(%d) = %q, want %q", tc.bytes, got, tc.want)
+		if got := formatTrafficValue(tc.bytes, trafficTotal); got != tc.want {
+			t.Errorf("累计流量(%d) = %q, want %q", tc.bytes, got, tc.want)
 		}
 	}
 }
@@ -304,8 +317,8 @@ func TestTrafficLineFitsTheWidthByDroppingTheTotalsFirst(t *testing.T) {
 	m := newTestModel(t, session, false)
 	sample := core.TrafficSample{
 		UpRate: 1024, DownRate: 2048,
-		UpTotal: 3072, DownTotal: 4096,
-		HasUpTotal: true, HasDownTotal: true,
+		UpTotal:   core.TrafficTotal{Bytes: 3072, Reported: true},
+		DownTotal: core.TrafficTotal{Bytes: 4096, Reported: true},
 	}
 	read := startCore(t, m)
 	feedTraffic(t, m, session, read, core.TrafficUpdate{State: core.TrafficLive, Sample: sample})
@@ -337,8 +350,8 @@ func TestTrafficInterruptionFallsBackToTheMarkBeforeHiding(t *testing.T) {
 	m := newTestModel(t, session, false)
 	sample := core.TrafficSample{
 		UpRate: 1024, DownRate: 2048,
-		UpTotal: 3072, DownTotal: 4096,
-		HasUpTotal: true, HasDownTotal: true,
+		UpTotal:   core.TrafficTotal{Bytes: 3072, Reported: true},
+		DownTotal: core.TrafficTotal{Bytes: 4096, Reported: true},
 	}
 	read := startCore(t, m)
 	feedTraffic(t, m, session, read, core.TrafficUpdate{State: core.TrafficInterrupted, Sample: sample})
@@ -500,8 +513,8 @@ func TestSwitchingNodeKeepsTheTrafficReading(t *testing.T) {
 
 	next := core.TrafficSample{
 		UpRate: 1024, DownRate: 1024,
-		UpTotal: 5 * 1024, DownTotal: 6 * 1024,
-		HasUpTotal: true, HasDownTotal: true,
+		UpTotal:   core.TrafficTotal{Bytes: 5 * 1024, Reported: true},
+		DownTotal: core.TrafficTotal{Bytes: 6 * 1024, Reported: true},
 	}
 	feedTraffic(t, m, session, read, core.TrafficUpdate{State: core.TrafficLive, Sample: next})
 	if line := trafficLine(t, m); line != "流量  ↑ 1.0 KiB/s  ↓ 1.0 KiB/s  ·  累计 ↑ 5.0 KiB  ↓ 6.0 KiB" {
@@ -556,6 +569,83 @@ func TestRestartClearsTheReadingAndDropsOldObservationUpdates(t *testing.T) {
 	feedTraffic(t, m, session, newRead, core.TrafficUpdate{State: core.TrafficWaiting})
 	if line := trafficLine(t, m); line != "流量  ↑ —  ↓ —" {
 		t.Fatalf("新内核应当从等待首样本开始，实际 %q", line)
+	}
+}
+
+func TestStoppingTheCoreClearsTheReadingBeforeTheStopFinishes(t *testing.T) {
+	session := &fakeSession{nodes: testNodes()}
+	m := newTestModel(t, session, false)
+	read := startCore(t, m)
+	read = feedTraffic(t, m, session, read, core.TrafficUpdate{
+		State:  core.TrafficLive,
+		Sample: liveTrafficSample(),
+	})
+	if line := trafficLine(t, m); line == "" {
+		t.Fatal("停止前应当有读数")
+	}
+
+	_, stopCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	if stopCmd == nil {
+		t.Fatal("s 应当返回停止命令")
+	}
+	// The core is on its way out: its reading must already be gone, not wait
+	// for the stop to answer.
+	if line := trafficLine(t, m); line != "" {
+		t.Fatalf("发起停止时流量行就应当消失，实际 %q", line)
+	}
+	if session.trafficCtxs[0].Err() == nil {
+		t.Fatal("发起停止时应当立即取消实时流量观察")
+	}
+
+	// A failed stop leaves no core behind; the reading of the old one must not
+	// come back through the error path.
+	m.Update(stoppedMsg{err: errors.New("停止失败")})
+	if line := trafficLine(t, m); line != "" {
+		t.Fatalf("停止失败后旧读数不应回来，实际 %q", line)
+	}
+
+	// A late update from the cancelled observation is dropped too.
+	session.trafficStreams[0] <- core.TrafficUpdate{State: core.TrafficLive, Sample: liveTrafficSample()}
+	m.Update(read())
+	if line := trafficLine(t, m); line != "" {
+		t.Fatalf("旧观察的迟到更新不应恢复已清空的流量行，实际 %q", line)
+	}
+}
+
+func TestRestartingTheCoreClearsTheReadingBeforeTheRestartFinishes(t *testing.T) {
+	session := &fakeSession{nodes: testNodes()}
+	m := newTestModel(t, session, false)
+	read := startCore(t, m)
+	read = feedTraffic(t, m, session, read, core.TrafficUpdate{
+		State:  core.TrafficLive,
+		Sample: liveTrafficSample(),
+	})
+	if line := trafficLine(t, m); line == "" {
+		t.Fatal("重启前应当有读数")
+	}
+
+	_, restartCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	if restartCmd == nil {
+		t.Fatal("r 应当返回重启命令")
+	}
+	if line := trafficLine(t, m); line != "" {
+		t.Fatalf("发起重启时流量行就应当消失，实际 %q", line)
+	}
+	if session.trafficCtxs[0].Err() == nil {
+		t.Fatal("发起重启时应当立即取消旧观察")
+	}
+
+	// A failed restart still leaves the old core gone; its reading must not
+	// come back.
+	m.Update(restartedMsg{node: "HK-01", err: errors.New("重启失败")})
+	if line := trafficLine(t, m); line != "" {
+		t.Fatalf("重启失败后旧读数不应回来，实际 %q", line)
+	}
+
+	session.trafficStreams[0] <- core.TrafficUpdate{State: core.TrafficLive, Sample: liveTrafficSample()}
+	m.Update(read())
+	if line := trafficLine(t, m); line != "" {
+		t.Fatalf("旧观察的迟到更新不应恢复已清空的流量行，实际 %q", line)
 	}
 }
 

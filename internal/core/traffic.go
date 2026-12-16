@@ -35,6 +35,9 @@ const (
 // reading through this package.
 type TrafficSample = backend.TrafficSample
 
+// TrafficTotal is one direction's optional 累计流量 in a TrafficSample.
+type TrafficTotal = backend.TrafficTotal
+
 // TrafficUpdate is one state of the 实时流量 reading handed to the UI.
 type TrafficUpdate struct {
 	State TrafficState
@@ -111,9 +114,6 @@ func (s *Session) WatchTraffic(ctx context.Context) <-chan TrafficUpdate {
 		return updates
 	}
 	wait := s.trafficWait
-	if wait == nil {
-		wait = realTrafficWait{}
-	}
 	observed, cancel := context.WithCancel(ctx)
 	s.trafficCancel = cancel
 	s.mu.Unlock()

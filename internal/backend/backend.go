@@ -80,12 +80,23 @@ type Relay interface {
 	MeasureRelay(ctx context.Context, node, target string, timeout time.Duration) (time.Duration, error)
 }
 
+// TrafficTotal is one direction's 累计流量: the bytes the engine reports having
+// carried since this start. It is optional because older engines do not send
+// it. A missing total is not zero, so Reported keeps "the engine did not send
+// it" apart from "the engine sent 0"; the zero value means the engine did not
+// report it.
+type TrafficTotal struct {
+	// Bytes is the engine's cumulative count since this start.
+	Bytes uint64
+	// Reported says whether the engine sent this total.
+	Reported bool
+}
+
 // TrafficSample is one reading from a running engine's 实时流量 stream: the
 // bytes per second crossing the whole proxy port in each direction, and how
 // many bytes it has carried since the engine started.
 //
-// The totals are optional because older engines do not report them. A missing
-// total is not zero, so HasUpTotal and HasDownTotal keep the two apart; a real
+// The totals are optional because older engines do not report them; a real
 // zero is a reading like any other. The sample carries no UI state: whether it
 // is current, interrupted or the first one is the session's business.
 type TrafficSample struct {
@@ -93,12 +104,8 @@ type TrafficSample struct {
 	UpRate   uint64
 	DownRate uint64
 	// UpTotal and DownTotal are the engine's cumulative bytes since this start.
-	// They are meaningful only when the matching Has field is true.
-	UpTotal   uint64
-	DownTotal uint64
-	// HasUpTotal and HasDownTotal report whether the engine sent that total.
-	HasUpTotal   bool
-	HasDownTotal bool
+	UpTotal   TrafficTotal
+	DownTotal TrafficTotal
 }
 
 // Traffic is an optional capability for backends that can report the running

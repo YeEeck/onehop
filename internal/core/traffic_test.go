@@ -194,8 +194,8 @@ func TestWatchTrafficStartsWithWaitingThenLive(t *testing.T) {
 
 	want := backend.TrafficSample{
 		UpRate: 100, DownRate: 200,
-		UpTotal: 300, DownTotal: 400,
-		HasUpTotal: true, HasDownTotal: true,
+		UpTotal:   backend.TrafficTotal{Bytes: 300, Reported: true},
+		DownTotal: backend.TrafficTotal{Bytes: 400, Reported: true},
 	}
 	samples <- want
 	got := nextTrafficUpdate(t, updates)

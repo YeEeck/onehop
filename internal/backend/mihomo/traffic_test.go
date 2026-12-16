@@ -53,16 +53,16 @@ func TestTrafficStreamReadsSamplesFromTheControlAPI(t *testing.T) {
 	if first.UpRate != 100 || first.DownRate != 200 {
 		t.Errorf("流量速率 = %d/%d, want 100/200", first.UpRate, first.DownRate)
 	}
-	if !first.HasUpTotal || !first.HasDownTotal || first.UpTotal != 300 || first.DownTotal != 400 {
+	if !first.UpTotal.Reported || !first.DownTotal.Reported || first.UpTotal.Bytes != 300 || first.DownTotal.Bytes != 400 {
 		t.Errorf("累计流量 = %d/%d（有值 %v/%v），want 300/400 且有值",
-			first.UpTotal, first.DownTotal, first.HasUpTotal, first.HasDownTotal)
+			first.UpTotal.Bytes, first.DownTotal.Bytes, first.UpTotal.Reported, first.DownTotal.Reported)
 	}
 
 	second := samples[1]
 	if second.UpRate != 1 || second.DownRate != 2 {
 		t.Errorf("第二个样本速率 = %d/%d, want 1/2", second.UpRate, second.DownRate)
 	}
-	if second.HasUpTotal || second.HasDownTotal {
+	if second.UpTotal.Reported || second.DownTotal.Reported {
 		t.Errorf("缺少累计字段时不应标记为有值: %#v", second)
 	}
 
@@ -105,16 +105,17 @@ func TestTrafficStreamKeepsMissingTotalsApartFromZero(t *testing.T) {
 		t.Fatalf("应当读到 3 个样本，实际 %d", len(samples))
 	}
 
-	if samples[0].HasUpTotal || samples[0].HasDownTotal {
+	if samples[0].UpTotal.Reported || samples[0].DownTotal.Reported {
 		t.Errorf("两个累计字段都缺失时不应标记有值: %#v", samples[0])
 	}
-	if samples[1].HasUpTotal {
+	if samples[1].UpTotal.Reported {
 		t.Errorf("只缺上行累计时不应标记上行有值: %#v", samples[1])
 	}
-	if !samples[1].HasDownTotal || samples[1].DownTotal != 9 {
+	if !samples[1].DownTotal.Reported || samples[1].DownTotal.Bytes != 9 {
 		t.Errorf("下行累计应保留，实际 %#v", samples[1])
 	}
-	if !samples[2].HasUpTotal || !samples[2].HasDownTotal || samples[2].UpTotal != 0 || samples[2].DownTotal != 0 {
+	if !samples[2].UpTotal.Reported || !samples[2].DownTotal.Reported ||
+		samples[2].UpTotal.Bytes != 0 || samples[2].DownTotal.Bytes != 0 {
 		t.Errorf("真实的 0 累计是合法读数，实际 %#v", samples[2])
 	}
 	if samples[2].UpRate != 0 || samples[2].DownRate != 0 {
@@ -284,6 +285,101 @@ func (c *manualTrafficClock) durations() []time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]time.Duration(nil), c.requested...)
+}
+
+func TestTrafficStreamEndsAfterThreeSecondsBeforeTheResponseHeaders(t *testing.T) {
+	started := make(chan struct{})
+	requestGone := make(chan struct{})
+	control, _ := newTestController(t, func(_ http.ResponseWriter, r *http.Request) {
+		// Accept the connection and send no response headers at all: the
+		// silence window is the only thing that can end this stream.
+		close(started)
+		<-r.Context().Done()
+		close(requestGone)
+	})
+	clock := newManualTrafficClock()
+	control.clock = clock
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	samples := make(chan backend.TrafficSample, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- control.watchTraffic(ctx, func(sample backend.TrafficSample) {
+			samples <- sample
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("请求没有到达控制接口")
+	}
+
+	var timer chan time.Time
+	select {
+	case timer = <-clock.calls:
+	case <-time.After(time.Second):
+		t.Fatal("等待响应头期间也应当开始 3 秒静默计时")
+	}
+	timer <- time.Now()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errTrafficSilence) {
+			t.Fatalf("等待响应头期间静默应返回 errTrafficSilence，实际 %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("静默计时触发后流应当结束，不应一直等响应头")
+	}
+	select {
+	case <-requestGone:
+	case <-time.After(time.Second):
+		t.Fatal("静默判定后应当取消对内核的请求")
+	}
+	select {
+	case sample := <-samples:
+		t.Fatalf("等待响应头期间不应交付样本，实际 %#v", sample)
+	default:
+	}
+}
+
+func TestTrafficStreamStopsWhenContextIsCancelledBeforeTheResponseHeaders(t *testing.T) {
+	started := make(chan struct{})
+	requestGone := make(chan struct{})
+	control, _ := newTestController(t, func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(requestGone)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- control.watchTraffic(ctx, func(backend.TrafficSample) {})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("请求没有到达控制接口")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("等待响应头时取消应返回 context.Canceled，实际 %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("context 取消后流应当立即停止")
+	}
+	select {
+	case <-requestGone:
+	case <-time.After(time.Second):
+		t.Fatal("context 取消应当终止对内核的请求")
+	}
 }
 
 func TestTrafficStreamEndsAfterThreeSecondsOfSilence(t *testing.T) {
