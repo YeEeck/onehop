@@ -45,6 +45,10 @@ type Session struct {
 	mu       sync.Mutex
 	instance backend.Instance
 	selected string
+	// trafficCancel cancels the 实时流量 observation currently attached to the
+	// running core, if any. It lives here so stopping or replacing the core
+	// silences the old stream even if the UI is slow to cancel its side.
+	trafficCancel context.CancelFunc
 }
 
 // NewSession validates options and returns an idle session.
@@ -197,6 +201,9 @@ func (s *Session) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	instance := s.instance
 	s.instance = nil
+	// The observation belongs to the core going away: cancel it before Stop
+	// blocks, so no late sample describes a core that is no longer running.
+	s.cancelTrafficLocked()
 	s.mu.Unlock()
 
 	var err error
@@ -219,4 +226,14 @@ func (s *Session) Restart(ctx context.Context, node string) error {
 		node = s.Selected()
 	}
 	return s.Start(ctx, node)
+}
+
+// cancelTrafficLocked cancels the current 实时流量 observation, if any. The
+// caller must hold s.mu.
+func (s *Session) cancelTrafficLocked() {
+	if s.trafficCancel == nil {
+		return
+	}
+	s.trafficCancel()
+	s.trafficCancel = nil
 }

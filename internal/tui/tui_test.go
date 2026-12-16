@@ -36,6 +36,12 @@ type fakeSession struct {
 	batches  [][]string
 	batchCtx context.Context
 
+	// trafficCtxs records every 实时流量 observation's context and
+	// trafficStreams holds the channels they returned, so a test can feed
+	// states and prove a cancelled observation was abandoned.
+	trafficCtxs    []context.Context
+	trafficStreams []chan core.TrafficUpdate
+
 	// results overrides what a measurement returns; a node without an entry
 	// is reported as a 12ms handshake and a 245ms 经节点延迟.
 	results map[string]core.Measurement
@@ -103,6 +109,16 @@ func (f *fakeSession) result(name string) core.Measurement {
 		Handshake: core.HandshakeResult{Verdict: core.VerdictMeasured, Latency: 12 * time.Millisecond},
 		Relay:     core.RelayResult{Verdict: core.VerdictMeasured, Latency: 245 * time.Millisecond},
 	}
+}
+
+// WatchTraffic hands back a channel a test drives by hand. It stays open until
+// the test says otherwise, so a late state can race a newer observation the way
+// a real cancelled stream would.
+func (f *fakeSession) WatchTraffic(ctx context.Context) <-chan core.TrafficUpdate {
+	f.trafficCtxs = append(f.trafficCtxs, ctx)
+	stream := make(chan core.TrafficUpdate, 16)
+	f.trafficStreams = append(f.trafficStreams, stream)
+	return stream
 }
 
 func testNodes() []subscription.Node {

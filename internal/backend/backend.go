@@ -79,3 +79,43 @@ type Relay interface {
 	// allowed to block on a node that never answers.
 	MeasureRelay(ctx context.Context, node, target string, timeout time.Duration) (time.Duration, error)
 }
+
+// TrafficSample is one reading from a running engine's 实时流量 stream: the
+// bytes per second crossing the whole proxy port in each direction, and how
+// many bytes it has carried since the engine started.
+//
+// The totals are optional because older engines do not report them. A missing
+// total is not zero, so HasUpTotal and HasDownTotal keep the two apart; a real
+// zero is a reading like any other. The sample carries no UI state: whether it
+// is current, interrupted or the first one is the session's business.
+type TrafficSample struct {
+	// UpRate and DownRate are bytes per second, as the engine reported them.
+	UpRate   uint64
+	DownRate uint64
+	// UpTotal and DownTotal are the engine's cumulative bytes since this start.
+	// They are meaningful only when the matching Has field is true.
+	UpTotal   uint64
+	DownTotal uint64
+	// HasUpTotal and HasDownTotal report whether the engine sent that total.
+	HasUpTotal   bool
+	HasDownTotal bool
+}
+
+// Traffic is an optional capability for backends that can report the running
+// engine's 实时流量: how many bytes per second the whole proxy port is carrying
+// up and down, plus the engine's own totals since this start.
+//
+// It hangs off Instance for the same reason Relay does: there is no traffic to
+// observe before Start. A backend that cannot do it simply does not implement
+// Traffic, and the UI says 不支持 instead of treating it as a failure. The
+// samples describe the whole proxy port, not one node, and are never smoothed
+// or summed by onehop.
+type Traffic interface {
+	// WatchTraffic delivers the engine's samples to emit, one at a time, until
+	// ctx is cancelled, the stream ends, or the engine sends something that
+	// cannot be read; the returned error says which ended a broken stream.
+	// emit is called from the calling goroutine, so callers need no locking of
+	// their own. WatchTraffic does not retry: observing again is the session's
+	// decision, made with a fresh call.
+	WatchTraffic(ctx context.Context, emit func(TrafficSample)) error
+}

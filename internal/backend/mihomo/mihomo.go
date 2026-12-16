@@ -182,6 +182,13 @@ func (i *instance) MeasureRelay(ctx context.Context, node, target string, timeou
 	return i.controller.measureDelay(ctx, node, target, timeout)
 }
 
+// WatchTraffic streams the core's 实时流量 samples, implementing
+// backend.Traffic. The controller address and secret stay inside this package:
+// the session only sees samples.
+func (i *instance) WatchTraffic(ctx context.Context, emit func(backend.TrafficSample)) error {
+	return i.controller.watchTraffic(ctx, emit)
+}
+
 // Exited reports whether the core process has ended.
 func (i *instance) Exited() bool {
 	select {

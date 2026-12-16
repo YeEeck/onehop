@@ -33,6 +33,10 @@ type Session interface {
 	// MeasureMany starts a measurement batch and hands back the results as they
 	// become final. It returns at once; the caller streams from the channel.
 	MeasureMany(ctx context.Context, names []string) <-chan core.Measurement
+	// WatchTraffic starts observing the running core's 实时流量 and hands back
+	// its states as they change. It returns at once; cancelling ctx stops the
+	// observation.
+	WatchTraffic(ctx context.Context) <-chan core.TrafficUpdate
 }
 
 // Options is everything the UI needs to draw itself and drive the session.
@@ -212,6 +216,13 @@ type model struct {
 	// ends, so the list cannot reshuffle itself under an in-flight … marker.
 	order sortOrder
 
+	// traffic is the latest 实时流量 reading for the running core, or nil when
+	// there is none. trafficObs is the observation producing it; its id keeps a
+	// cancelled observation's late update off the next core's reading.
+	traffic    *core.TrafficUpdate
+	trafficObs *trafficObs
+	trafficID  int
+
 	state    core.State
 	config   string
 	listen   string
@@ -323,19 +334,38 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.state = m.session.State()
 		return m, tea.Tick(crashPollInterval, func(t time.Time) tea.Msg { return pollMsg{} })
 
+	case trafficMsg:
+		if m.trafficObs == nil || msg.id != m.trafficObs.id {
+			return m, nil
+		}
+		update := msg.update
+		m.traffic = &update
+		return m, nextTrafficCmd(m.trafficObs)
+
+	case trafficDoneMsg:
+		if m.trafficObs == nil || msg.id != m.trafficObs.id {
+			return m, nil
+		}
+		// The stream is over, but its last state is still the reading on
+		// screen: 不支持, 不可用 and 采样中断 stay visible until the core goes.
+		m.trafficObs.cancel()
+		m.trafficObs = nil
+		return m, nil
+
 	case startedMsg:
 		m.busy = false
 		m.state = m.session.State()
 		if msg.err != nil {
+			m.stopTraffic()
 			m.fail(msg.err.Error())
-		} else {
-			// A new core has measured nothing through any node yet; the handshake
-			// numbers stay, because they never involved a core.
-			m.clearRelay()
-			m.failing = false
-			m.status = fmt.Sprintf("已启动: %s（%s）", msg.node, m.state.ProxyAddr)
+			return m, nil
 		}
-		return m, nil
+		// A new core has measured nothing through any node yet; the handshake
+		// numbers stay, because they never involved a core.
+		m.clearRelay()
+		m.failing = false
+		m.status = fmt.Sprintf("已启动: %s（%s）", msg.node, m.state.ProxyAddr)
+		return m, m.startTraffic()
 
 	case switchedMsg:
 		m.busy = false
@@ -351,6 +381,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case stoppedMsg:
 		m.busy = false
 		m.state = m.session.State()
+		// The reading belonged to the core that is gone; it goes with it.
+		m.stopTraffic()
 		// The core every 经节点 number came from is gone: stop asking it, and keep
 		// what it already said only as a memory that no longer holds.
 		m.cancelMeasure()
@@ -373,14 +405,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// A restart replaces the core, so a batch aimed at the old one is
 		// measuring something that no longer exists.
 		m.cancelMeasure()
+		// A new core starts its 实时流量 from zero, so the old reading is gone
+		// before the new observation sends its first state.
+		m.stopTraffic()
 		if msg.err != nil {
 			m.fail("重启失败: " + msg.err.Error())
-		} else {
-			m.clearRelay()
-			m.failing = false
-			m.status = fmt.Sprintf("已重启: %s", msg.node)
+			return m, nil
 		}
-		return m, nil
+		m.clearRelay()
+		m.failing = false
+		m.status = fmt.Sprintf("已重启: %s", msg.node)
+		return m, m.startTraffic()
 
 	case measuredMsg:
 		return m.handleMeasured(msg)
@@ -823,7 +858,9 @@ func (m *model) quit() (tea.Model, tea.Cmd) {
 	}
 	// Nothing may outlive the screen: a batch still in flight would otherwise keep
 	// talking to a core that is about to be stopped, and quitting never waits for
-	// a measurement to finish.
+	// a measurement to finish. The 实时流量 observation is cancelled just as
+	// eagerly; its stream does not hold up the exit.
+	m.stopTraffic()
 	m.cancelMeasure()
 	if m.session.Running() && !m.keep {
 		m.busy = true
@@ -991,7 +1028,11 @@ func (m *model) View() string {
 
 	var out strings.Builder
 	out.WriteString(m.renderHeader())
-	out.WriteString("\n\n")
+	// The 实时流量 line takes over the blank row between the header and the
+	// list; when there is no reading it stays that blank row.
+	out.WriteString("\n")
+	out.WriteString(m.renderTraffic())
+	out.WriteString("\n")
 	out.WriteString(m.renderList())
 	out.WriteString("\n")
 	out.WriteString(m.renderStatus())

@@ -28,6 +28,10 @@ type controller struct {
 	baseURL string
 	secret  string
 	client  *http.Client
+	// clock is the wait seam for the 实时流量 silence window. Production uses
+	// the wall clock; tests replace it so a three-second silence can be proven
+	// without waiting three seconds.
+	clock trafficClock
 }
 
 func newController(port int, secret string) *controller {
@@ -36,6 +40,7 @@ func newController(port int, secret string) *controller {
 		baseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
 		secret:  secret,
 		client:  &http.Client{Timeout: 5 * time.Second},
+		clock:   realTrafficClock{},
 	}
 }
 
