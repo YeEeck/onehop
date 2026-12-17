@@ -9,7 +9,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"onehop/internal/core"
 	"onehop/internal/subscription"
@@ -105,7 +105,7 @@ func columnHeader(t *testing.T, m *model) string {
 func relayCell(t *testing.T, row string) string {
 	t.Helper()
 	tail := tailCells(row, relayWidth)
-	if width := runewidth.StringWidth(tail); width != relayWidth {
+	if width := ansi.StringWidth(tail); width != relayWidth {
 		t.Fatalf("行太短，放不下经节点列（%d 格）: %q", width, row)
 	}
 	return strings.TrimSpace(tail)
@@ -116,13 +116,13 @@ func relayCell(t *testing.T, row string) string {
 func nameFieldWidth(t *testing.T, m *model, row string) int {
 	t.Helper()
 	const gutter = 4 // the cursor arrow and the active dot, two cells each
-	indexWidth := runewidth.StringWidth(fmt.Sprintf("%d", len(m.nodes)))
+	indexWidth := ansi.StringWidth(fmt.Sprintf("%d", len(m.nodes)))
 	typeStart := strings.Index(row, "ss")
 	if typeStart < 0 {
 		t.Fatalf("行里找不到类型列: %q", row)
 	}
 	// gutter + index + separator + name cell + separator
-	return runewidth.StringWidth(row[:typeStart]) - gutter - indexWidth - 2
+	return ansi.StringWidth(row[:typeStart]) - gutter - indexWidth - 2
 }
 
 func TestOrderIndicesByRelayLatency(t *testing.T) {
@@ -335,7 +335,7 @@ func TestWideTerminalShowsBothNumericColumns(t *testing.T) {
 	if !strings.HasSuffix(header, "经节点") {
 		t.Errorf("经节点标题应当右对齐到最后一列，实际 %q", header)
 	}
-	if width := runewidth.StringWidth(header); width != m.width {
+	if width := ansi.StringWidth(header); width != m.width {
 		t.Errorf("列标题应当右对齐到第 %d 列，实际 %d", m.width, width)
 	}
 	if handshake, relay := numericCells(t, rowLine(t, m.View(), "HK-01")); handshake != "12ms" || relay != "245ms" {
@@ -355,7 +355,7 @@ func TestNarrowTerminalKeepsOnlyTheRelayColumn(t *testing.T) {
 	if !strings.HasSuffix(header, "经节点") {
 		t.Errorf("窄终端应当只保留经节点标题，实际 %q", header)
 	}
-	if width := runewidth.StringWidth(header); width != m.width {
+	if width := ansi.StringWidth(header); width != m.width {
 		t.Errorf("列标题应当右对齐到第 %d 列，实际 %d", m.width, width)
 	}
 
@@ -385,7 +385,7 @@ func TestNodeNameKeepsItsWidthInBothLayouts(t *testing.T) {
 		}
 		// A 60-cell name is the worst case: it has to be cut with an ellipsis
 		// rather than pushed off the row, and it has to be cut well past the floor.
-		if name := nodes[0].Name; field < runewidth.StringWidth(name) {
+		if name := nodes[0].Name; field < ansi.StringWidth(name) {
 			if !strings.Contains(row, "香香…") {
 				t.Errorf("宽度 %d 时放不下的节点名应当用省略号截断: %q", width, row)
 			}

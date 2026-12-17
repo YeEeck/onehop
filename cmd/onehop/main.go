@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"onehop/internal/backend"
 	"onehop/internal/backend/mihomo"
@@ -318,8 +318,8 @@ func cmdList(args []string) error {
 
 	nameWidth, typeWidth := 0, 0
 	for _, node := range result.Nodes {
-		nameWidth = maxInt(nameWidth, runewidth.StringWidth(node.Name))
-		typeWidth = maxInt(typeWidth, runewidth.StringWidth(node.Type))
+		nameWidth = maxInt(nameWidth, ansi.StringWidth(node.Name))
+		typeWidth = maxInt(typeWidth, ansi.StringWidth(node.Type))
 	}
 
 	fmt.Printf("共 %d 个节点\n", len(result.Nodes))
@@ -349,8 +349,8 @@ func cmdCheck(args []string) error {
 }
 
 func padRight(text string, width int) string {
-	text = runewidth.Truncate(text, width, "…")
-	if gap := width - runewidth.StringWidth(text); gap > 0 {
+	text = ansi.Truncate(text, width, "…")
+	if gap := width - ansi.StringWidth(text); gap > 0 {
 		return text + strings.Repeat(" ", gap)
 	}
 	return text

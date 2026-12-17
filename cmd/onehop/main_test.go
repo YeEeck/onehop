@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"onehop/internal/core"
 )
@@ -42,8 +42,14 @@ func TestPadRightTruncatesByDisplayWidth(t *testing.T) {
 	if got := padRight("这是一个很长的名字", 6); got != "这是… " {
 		t.Fatalf("padRight 截断结果异常: %q", got)
 	}
-	if width := runewidth.StringWidth(padRight("这是一个很长的名字", 6)); width != 6 {
+	if width := ansi.StringWidth(padRight("这是一个很长的名字", 6)); width != 6 {
 		t.Fatalf("padRight 结果宽度 = %d, want 6", width)
+	}
+	// A flag is one grapheme cluster and two columns, whatever the locale says: the
+	// same measure the TUI and the renderer use, so the list's columns stay aligned
+	// on a subscription whose names begin with one.
+	if got := padRight("\U0001F1ED\U0001F1F0 香港", 9); got != "\U0001F1ED\U0001F1F0 香港  " {
+		t.Fatalf("国旗名的宽度应当按两个格子算: %q", got)
 	}
 }
 

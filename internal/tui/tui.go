@@ -13,7 +13,7 @@ import (
 
 	"github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"onehop/internal/core"
 	"onehop/internal/subscription"
@@ -86,9 +86,14 @@ const (
 	// 不适用 and 需要内核 share it in the list: none of them is a failure, and a
 	// cell has no room to tell them apart — the status line spells them out.
 	unmeasuredMark = "—"
-	// reservedRows is how many rows the header (3), the footer (2), the search
-	// line (1) and the column header (1) take from the list.
-	reservedRows = 7
+	// reservedRows is every row the screen spends before the list window gets
+	// one: the header (3), the 实时流量 slot (1), the column header (1), the
+	// bottom slot that carries the scroll indicator (1), the status line (1) and
+	// the help line (1). The search box is not one of them — it is drawn in the
+	// status line — and the frame may never be taller than the terminal: Bubble
+	// Tea drops the lines that do not fit from the top, which would take the
+	// title with them.
+	reservedRows = 8
 	// statusIndent is the two cells in front of the status line.
 	statusIndent = "  "
 	// readingsSeparator sits between the two readings in the status line.
@@ -127,6 +132,9 @@ const (
 	// of a row that says which node the row is about, so it is never squeezed
 	// past this to make room for a number.
 	minNameWidth = 10
+	// maxTypeWidth bounds the type column; every type onehop knows is shorter,
+	// and a longer one is cut with an ellipsis.
+	maxTypeWidth = 12
 )
 
 // Run starts the TUI and blocks until the user quits.
@@ -1130,19 +1138,19 @@ func (m *model) View() string {
 		return m.renderFarewell()
 	}
 
-	var out strings.Builder
-	out.WriteString(m.renderHeader())
-	// The 实时流量 line takes over the blank row between the header and the
-	// list; when there is no reading it stays that blank row.
-	out.WriteString("\n")
-	out.WriteString(m.renderTraffic())
-	out.WriteString("\n")
-	out.WriteString(m.renderList())
-	out.WriteString("\n")
-	out.WriteString(m.renderStatus())
-	out.WriteString("\n")
-	out.WriteString(m.renderHelp())
-	return out.String()
+	// Every part is one line except the header (three) and the list (its column
+	// header plus the window), and none of them ends with a newline: joining the
+	// parts is the whole frame, and its height is what reservedRows promises.
+	return strings.Join([]string{
+		m.renderHeader(),
+		// The 实时流量 line takes over the blank row between the header and the
+		// list; when there is no reading it stays that blank row.
+		m.renderTraffic(),
+		m.renderList(),
+		m.renderScrollSlot(),
+		m.renderStatus(),
+		m.renderHelp(),
+	}, "\n")
 }
 
 func (m *model) renderHeader() string {
@@ -1155,18 +1163,21 @@ func (m *model) renderHeader() string {
 	right := fmt.Sprintf("监听 %s", mode)
 	line := spread(left, right, m.width)
 
+	// The config name and the core line are the node's own text and can be longer
+	// than the terminal: they are cut here so no header row can ever spill past the
+	// frame's width.
 	second := dimStyle.Render(filepathBase(m.config))
 	if state.Running {
 		third := activeStyle.Render("● " + state.Node + "  " + state.ProxyAddr)
-		return line + "\n" + second + "\n" + third
+		return line + "\n" + truncatePlain(second, m.width) + "\n" + truncatePlain(third, m.width)
 	}
-	return line + "\n" + second + "\n" + dimStyle.Render("○ 未启动")
+	return line + "\n" + truncatePlain(second, m.width) + "\n" + dimStyle.Render("○ 未启动")
 }
 
-// renderList draws the window of visible nodes plus a scroll indicator.
+// renderList draws the window of visible nodes under its column header.
 func (m *model) renderList() string {
 	if len(m.visible) == 0 {
-		return dimStyle.Render("  （没有匹配的节点）") + "\n"
+		return dimStyle.Render("  （没有匹配的节点）")
 	}
 
 	height := m.listHeight()
@@ -1185,18 +1196,25 @@ func (m *model) renderList() string {
 	}
 	indexWidth := len(fmt.Sprintf("%d", len(m.nodes)))
 
-	var builder strings.Builder
-	builder.WriteString(m.renderColumnHeader())
-	builder.WriteString("\n")
+	lines := make([]string, 0, 1+end-start)
+	lines = append(lines, m.renderColumnHeader())
 	for position := start; position < end; position++ {
 		node := m.nodes[m.visible[position]]
-		builder.WriteString(m.renderRow(node, m.visible[position], indexWidth, position == m.cursor, node.Name == activeName))
-		builder.WriteString("\n")
+		lines = append(lines, m.renderRow(node, m.visible[position], indexWidth, position == m.cursor, node.Name == activeName))
 	}
-	if len(m.visible) > height {
-		builder.WriteString(dimStyle.Render(fmt.Sprintf("  … %d/%d", m.cursor+1, len(m.visible))))
+	return strings.Join(lines, "\n")
+}
+
+// renderScrollSlot draws the one row between the window and the status line: the
+// scroll indicator while the list is longer than the window, and the blank
+// separator that has always sat there otherwise. It is a row of its own rather
+// than a tail on the list so the window keeps a fixed height and the frame can be
+// counted exactly.
+func (m *model) renderScrollSlot() string {
+	if len(m.visible) <= m.listHeight() {
+		return ""
 	}
-	return builder.String()
+	return dimStyle.Render(fmt.Sprintf("  … %d/%d", m.cursor+1, len(m.visible)))
 }
 
 func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, isCursor, isActive bool) string {
@@ -1213,26 +1231,90 @@ func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, i
 
 	// Type and address get bounded columns; the name absorbs the remainder.
 	address := node.Address()
-	addrWidth := runewidth.StringWidth(address)
-	if limit := m.width / 3; addrWidth > limit {
-		addrWidth = limit
+	plan := planRow(m.width, indexWidth, ansi.StringWidth(node.Type), ansi.StringWidth(address), m.showsHandshakeColumn())
+
+	row := gutter + mark + index + " " + padRight(truncateText(node.Name, plan.nameWidth), plan.nameWidth)
+	if plan.typeWidth > 0 {
+		row += " " + dimStyle.Render(padRight(truncateText(node.Type, plan.typeWidth), plan.typeWidth))
 	}
-	typeWidth := runewidth.StringWidth(node.Type)
-	if typeWidth > 12 {
-		typeWidth = 12
+	if plan.addrWidth > 0 {
+		row += " " + padLeft(truncateText(address, plan.addrWidth), plan.addrWidth)
+	}
+	row += m.renderNumbers(node)
+
+	// A terminal this narrow cannot hold even the fixed columns. Cut the row here,
+	// with the same function the renderer would use, so the layout's promise (no
+	// row is ever wider than the terminal) holds in one place instead of depending
+	// on who measures first.
+	if ansi.StringWidth(row) > m.width {
+		row = ansi.Truncate(row, m.width, "")
+	}
+	return row
+}
+
+// rowPlan is how one list row spends the terminal's width. The row and the width
+// budget both ask it, so a column cannot be counted twice or forgotten the way
+// the four separators once were.
+type rowPlan struct {
+	indexWidth int
+	nameWidth  int
+	// typeWidth and addrWidth are 0 when that column is dropped so the name stays
+	// readable on a narrow terminal.
+	typeWidth int
+	addrWidth int
+	handshake bool
+}
+
+// planRow lays out one row at width.
+//
+// Type and address take their own caps first. When that leaves the name less than
+// minNameWidth the address gives way, and then the type: the name is the only part
+// of a row that says which node the row is about, while the numbers are the reason
+// the list exists, so a column of addresses is worth less than a readable name.
+// The name then takes whatever is left, one cell at least.
+func planRow(width, indexWidth, wantType, wantAddr int, handshake bool) rowPlan {
+	plan := rowPlan{indexWidth: indexWidth, handshake: handshake}
+	plan.typeWidth = wantType
+	if plan.typeWidth > maxTypeWidth {
+		plan.typeWidth = maxTypeWidth
+	}
+	plan.addrWidth = wantAddr
+	if limit := width / 3; plan.addrWidth > limit {
+		plan.addrWidth = limit
 	}
 
-	const gaps = 8 // gutter(2) + mark(2) + four single-space separators before the numbers
-	nameWidth := m.width - (gaps + indexWidth + typeWidth + addrWidth + m.numericWidth())
-	if nameWidth < minNameWidth {
-		nameWidth = minNameWidth
+	for plan.addrWidth > 0 && width-plan.fixedCells() < minNameWidth {
+		plan.addrWidth = 0
 	}
+	for plan.typeWidth > 0 && width-plan.fixedCells() < minNameWidth {
+		plan.typeWidth = 0
+	}
+	plan.nameWidth = width - plan.fixedCells()
+	if plan.nameWidth < 1 {
+		plan.nameWidth = 1
+	}
+	return plan
+}
 
-	name := padRight(runewidth.Truncate(node.Name, nameWidth, "…"), nameWidth)
-	typeText := padRight(runewidth.Truncate(node.Type, typeWidth, "…"), typeWidth)
-	addrText := padLeft(runewidth.Truncate(address, addrWidth, "…"), addrWidth)
+// fixedCells is every cell of a row except the name: the gutter and the active
+// mark (two cells each), the index, one separator per shown column, and the
+// numeric block — whose own leading separator numericWidth already counts.
+func (p rowPlan) fixedCells() int {
+	cells := 2 + 2 + p.indexWidth + 1 + numericWidth(p.handshake)
+	if p.typeWidth > 0 {
+		cells += 1 + p.typeWidth
+	}
+	if p.addrWidth > 0 {
+		cells += 1 + p.addrWidth
+	}
+	return cells
+}
 
-	return gutter + mark + index + " " + name + " " + dimStyle.Render(typeText) + " " + addrText + m.renderNumbers(node)
+// cells is how wide the whole row comes out: the invariant the layout is built on,
+// since a row wider than the terminal is a row the renderer cuts at the right end,
+// where the 经节点 number sits.
+func (p rowPlan) cells() int {
+	return p.fixedCells() + p.nameWidth
 }
 
 // renderNumbers draws the numeric columns that are currently shown, one leading
@@ -1252,9 +1334,9 @@ func (m *model) renderNumbers(node subscription.Node) string {
 }
 
 // numericWidth is the display width renderNumbers needs, separators included.
-func (m *model) numericWidth() int {
+func numericWidth(handshake bool) int {
 	width := 1 + relayWidth
-	if m.showsHandshakeColumn() {
+	if handshake {
 		width += 1 + handshakeWidth
 	}
 	return width
@@ -1357,15 +1439,31 @@ func formatLatency(latency time.Duration) string {
 	return fmt.Sprintf("%dms", latency.Round(time.Millisecond).Milliseconds())
 }
 
+// truncateText cuts text to at most width cells, ending it with … when it had to
+// cut. ansi.Truncate never leaves half a wide character or an unterminated escape
+// sequence behind, and it measures exactly the way the renderer does.
+func truncateText(text string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	return ansi.Truncate(text, width, "…")
+}
+
+// padRight fills text up to a column of exactly width cells. A text wider than the
+// column is cut first, silently: a fixed-width cell that grows would push the
+// row's tail — the 经节点 number — out of the frame, where the renderer would cut
+// it instead.
 func padRight(text string, width int) string {
-	if gap := width - runewidth.StringWidth(text); gap > 0 {
+	text = ansi.Truncate(text, width, "")
+	if gap := width - ansi.StringWidth(text); gap > 0 {
 		return text + strings.Repeat(" ", gap)
 	}
 	return text
 }
 
 func padLeft(text string, width int) string {
-	if gap := width - runewidth.StringWidth(text); gap > 0 {
+	text = ansi.Truncate(text, width, "")
+	if gap := width - ansi.StringWidth(text); gap > 0 {
 		return strings.Repeat(" ", gap) + text
 	}
 	return text
@@ -1385,7 +1483,7 @@ func (m *model) renderStatus() string {
 	message := m.message()
 	style := m.messageStyle()
 
-	width := m.width - runewidth.StringWidth(statusIndent)
+	width := m.width - ansi.StringWidth(statusIndent)
 	if width <= 0 {
 		return statusIndent + truncatePlain(message, width)
 	}
@@ -1401,7 +1499,7 @@ func (m *model) renderStatus() string {
 	}
 
 	text := truncatePlain(message, width-needed-1)
-	gap := width - runewidth.StringWidth(text) - needed
+	gap := width - ansi.StringWidth(text) - needed
 	return statusIndent + style.Render(text) + strings.Repeat(" ", gap) + renderReadings(readings, needed)
 }
 
@@ -1445,9 +1543,9 @@ func readingsWidth(parts []reading) int {
 	width := 0
 	for index, part := range parts {
 		if index > 0 {
-			width += runewidth.StringWidth(readingsSeparator)
+			width += ansi.StringWidth(readingsSeparator)
 		}
-		width += runewidth.StringWidth(part.segment)
+		width += ansi.StringWidth(part.segment)
 	}
 	return width
 }
@@ -1463,7 +1561,7 @@ func renderReadings(parts []reading, width int) string {
 			break
 		}
 		if index > 0 {
-			separatorWidth := runewidth.StringWidth(readingsSeparator)
+			separatorWidth := ansi.StringWidth(readingsSeparator)
 			if separatorWidth > left {
 				break
 			}
@@ -1471,11 +1569,11 @@ func renderReadings(parts []reading, width int) string {
 			left -= separatorWidth
 		}
 		text := part.segment
-		if runewidth.StringWidth(text) > left {
-			text = runewidth.Truncate(text, left, "…")
+		if ansi.StringWidth(text) > left {
+			text = ansi.Truncate(text, left, "…")
 		}
 		builder.WriteString(part.style.Render(text))
-		left -= runewidth.StringWidth(text)
+		left -= ansi.StringWidth(text)
 	}
 	return builder.String()
 }
@@ -1532,7 +1630,7 @@ func (m *model) renderHelp() string {
 
 	for {
 		line := joinHints(hints, shown)
-		if runewidth.StringWidth(line) <= width {
+		if ansi.StringWidth(line) <= width {
 			return dimStyle.Render("  " + line)
 		}
 		victim := -1
@@ -1567,13 +1665,17 @@ func (m *model) renderFarewell() string {
 	return "\n  " + statusStyle.Render("正在停止内核…") + "\n"
 }
 
-// spread left- and right-aligns two strings within width.
+// spread left- and right-aligns two strings within width. Either may carry colour
+// escapes: the width is measured the way the renderer measures it, so a styled
+// title costs its text and not its escape sequences.
 func spread(left, right string, width int) string {
-	leftWidth := runewidth.StringWidth(left)
-	rightWidth := runewidth.StringWidth(right)
+	leftWidth := ansi.StringWidth(left)
+	rightWidth := ansi.StringWidth(right)
 	gap := width - leftWidth - rightWidth
 	if gap < 1 {
-		return left
+		// The right-hand text gives way first, but the left must not run past the
+		// terminal either.
+		return truncatePlain(left, width)
 	}
 	return left + strings.Repeat(" ", gap) + right
 }
@@ -1582,7 +1684,7 @@ func truncatePlain(text string, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	return runewidth.Truncate(text, width, "…")
+	return ansi.Truncate(text, width, "…")
 }
 
 func listenLabel(listen string, port int, allowLAN bool) string {

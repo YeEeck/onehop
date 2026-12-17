@@ -10,7 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"onehop/internal/core"
 	"onehop/internal/probe"
@@ -444,17 +444,16 @@ func statusLine(t *testing.T, m *model) string {
 	return lines[len(lines)-2]
 }
 
-// tailCells returns the last n display cells of a rendered line.
+// tailCells returns the last n display cells of a rendered line, measured the way
+// the renderer measures them: a flag or an emoji is one grapheme cluster, not one
+// cell per rune.
 func tailCells(line string, n int) string {
-	runes := []rune(line)
-	width := 0
-	for index := len(runes) - 1; index >= 0; index-- {
-		width += runewidth.RuneWidth(runes[index])
-		if width >= n {
-			return string(runes[index:])
-		}
+	plain := stripANSI(line)
+	width := ansi.StringWidth(plain)
+	if width <= n {
+		return plain
 	}
-	return line
+	return ansi.TruncateLeft(plain, width-n, "")
 }
 
 // numericCells splits the two numeric columns off the end of a rendered row.
@@ -464,7 +463,7 @@ func tailCells(line string, n int) string {
 func numericCells(t *testing.T, row string) (handshake, relay string) {
 	t.Helper()
 	tail := tailCells(row, handshakeWidth+1+relayWidth)
-	if width := runewidth.StringWidth(tail); width != handshakeWidth+1+relayWidth {
+	if width := ansi.StringWidth(tail); width != handshakeWidth+1+relayWidth {
 		t.Fatalf("行太短，放不下两列数字（%d 格）: %q", width, row)
 	}
 	handshake = strings.TrimSpace(string([]rune(tail)[:handshakeWidth]))
@@ -647,7 +646,7 @@ func TestTheMessageGivesWayToTheReadings(t *testing.T) {
 	if !strings.HasSuffix(line, "握手 12ms · 经节点 245ms") {
 		t.Errorf("状态行应当以光标节点的读数结尾，实际 %q", line)
 	}
-	if width := runewidth.StringWidth(line); width != m.width {
+	if width := ansi.StringWidth(line); width != m.width {
 		t.Errorf("状态行应当正好占满 %d 列，实际 %d 列: %q", m.width, width, line)
 	}
 	if strings.Contains(line, "127.0.0.1") {
@@ -794,7 +793,7 @@ func TestColumnHeadersSitAboveTheirCells(t *testing.T) {
 	for index, line := range strings.Split(view, "\n") {
 		if headerIndex < 0 && strings.Contains(line, "握手") && strings.Contains(line, "经节点") {
 			headerIndex, header = index, line
-			if width := runewidth.StringWidth(line); width != m.width {
+			if width := ansi.StringWidth(line); width != m.width {
 				t.Errorf("列标题应当右对齐到第 %d 列，实际宽度 %d", m.width, width)
 			}
 		}
@@ -818,7 +817,7 @@ func TestColumnHeadersSitAboveTheirCells(t *testing.T) {
 	if !strings.HasSuffix(header, "经节点") {
 		t.Errorf("经节点 标题应当右对齐到最后一列，实际 %q", header)
 	}
-	handshakeEnd := runewidth.StringWidth(header[:strings.Index(header, "握手")]) + runewidth.StringWidth("握手")
+	handshakeEnd := ansi.StringWidth(header[:strings.Index(header, "握手")]) + ansi.StringWidth("握手")
 	if want := m.width - 1 - relayWidth; handshakeEnd != want {
 		t.Errorf("握手 标题应当截止在第 %d 列（握手列的右边缘），实际第 %d 列", want, handshakeEnd)
 	}
@@ -927,8 +926,8 @@ func TestHelpLineKeepsQuittingVisibleOnEveryWidth(t *testing.T) {
 	if strings.Contains(narrow, "r 重启") {
 		t.Errorf("%d 列时应当先丢掉重启提示，实际 %q", m.width, narrow)
 	}
-	if runewidth.StringWidth(narrow) > m.width-2 {
-		t.Errorf("%d 列时提示超过一行: %d 格", m.width, runewidth.StringWidth(narrow))
+	if ansi.StringWidth(narrow) > m.width-2 {
+		t.Errorf("%d 列时提示超过一行: %d 格", m.width, ansi.StringWidth(narrow))
 	}
 }
 

@@ -7,7 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"onehop/internal/core"
 )
@@ -154,14 +154,14 @@ func trafficReadingText(update core.TrafficUpdate, width int) string {
 	}
 
 	full := rates + "  ·  " + totals + mark
-	if runewidth.StringWidth(full) <= width {
+	if ansi.StringWidth(full) <= width {
 		return full
 	}
-	if ratesOnly := rates + mark; runewidth.StringWidth(ratesOnly) <= width {
+	if ratesOnly := rates + mark; ansi.StringWidth(ratesOnly) <= width {
 		return ratesOnly
 	}
 	if update.State == core.TrafficInterrupted {
-		if short := "流量  采样中断"; runewidth.StringWidth(short) <= width {
+		if short := "流量  采样中断"; ansi.StringWidth(short) <= width {
 			return short
 		}
 	}
@@ -170,7 +170,7 @@ func trafficReadingText(update core.TrafficUpdate, width int) string {
 
 // fitTraffic returns text when it fits width and "" when it does not.
 func fitTraffic(text string, width int) string {
-	if runewidth.StringWidth(text) > width {
+	if ansi.StringWidth(text) > width {
 		return ""
 	}
 	return text

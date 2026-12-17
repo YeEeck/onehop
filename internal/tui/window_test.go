@@ -23,7 +23,7 @@ func scrollingModel(t *testing.T, count int) *model {
 		}
 	}
 	m := newTestModel(t, &fakeSession{nodes: nodes}, false)
-	m.height = 12 // listHeight is 12-7 = 5
+	m.height = 12 // listHeight is 12-8 = 4
 	return m
 }
 
@@ -88,29 +88,29 @@ func TestArrowTravelsToTheBottomBeforeTheWindowFollows(t *testing.T) {
 func TestArrowTravelsToTheTopBeforeTheWindowFollows(t *testing.T) {
 	m := scrollingModel(t, 30)
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("G")})
-	if m.cursor != 29 || m.top != 25 {
+	if m.cursor != 29 || m.top != 26 {
 		t.Fatalf("G 应当把光标和窗口都放到列表末尾: cursor=%d top=%d", m.cursor, m.top)
 	}
 
 	height := m.listHeight()
 	for i := 1; i < height; i++ {
 		m.Update(tea.KeyMsg{Type: tea.KeyUp})
-		if m.top != 25 {
+		if m.top != 26 {
 			t.Fatalf("第 %d 次 ↑ 光标还在窗口内，窗口不该动: top=%d", i, m.top)
 		}
 	}
-	if m.cursor != 25 {
+	if m.cursor != 26 {
 		t.Fatalf("光标应当走到窗口顶边: cursor=%d", m.cursor)
 	}
-	if got := listNames(t, m)[0]; got != "N-25" {
+	if got := listNames(t, m)[0]; got != "N-26" {
 		t.Fatalf("窗口不该动，首行是 %q", got)
 	}
 
 	m.Update(tea.KeyMsg{Type: tea.KeyUp})
-	if m.cursor != 24 || m.top != 24 {
+	if m.cursor != 25 || m.top != 25 {
 		t.Fatalf("光标越过顶边后窗口才上移一行: cursor=%d top=%d", m.cursor, m.top)
 	}
-	if got := listNames(t, m)[0]; got != "N-24" {
+	if got := listNames(t, m)[0]; got != "N-25" {
 		t.Fatalf("窗口应当上移一行，首行是 %q", got)
 	}
 }
@@ -122,7 +122,7 @@ func TestPageKeysMoveTheCursorAndWindowTogether(t *testing.T) {
 	m.cursorClamp(2)
 
 	m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
-	if m.cursor != 7 || m.top != 5 {
+	if m.cursor != 6 || m.top != 4 {
 		t.Fatalf("PgDn 应当保持光标在第 2 行: cursor=%d top=%d", m.cursor, m.top)
 	}
 
@@ -134,7 +134,7 @@ func TestPageKeysMoveTheCursorAndWindowTogether(t *testing.T) {
 	// There is no page after the last one: neither the cursor nor the window moves.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("G")})
 	m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
-	if m.cursor != 29 || m.top != 25 {
+	if m.cursor != 29 || m.top != 26 {
 		t.Fatalf("到底后 PgDn 不该动: cursor=%d top=%d", m.cursor, m.top)
 	}
 }
@@ -145,7 +145,7 @@ func TestHomeAndEndShowTheFirstAndLastPage(t *testing.T) {
 	m := scrollingModel(t, 30)
 
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("G")})
-	if m.cursor != 29 || m.top != 25 {
+	if m.cursor != 29 || m.top != 26 {
 		t.Fatalf("G 应当看到最后一页: cursor=%d top=%d", m.cursor, m.top)
 	}
 
@@ -155,7 +155,7 @@ func TestHomeAndEndShowTheFirstAndLastPage(t *testing.T) {
 	}
 
 	m.Update(tea.KeyMsg{Type: tea.KeyEnd})
-	if m.cursor != 29 || m.top != 25 {
+	if m.cursor != 29 || m.top != 26 {
 		t.Fatalf("End 应当和 G 一样: cursor=%d top=%d", m.cursor, m.top)
 	}
 
@@ -180,7 +180,7 @@ func TestResizeKeepsTheCursorInTheWindow(t *testing.T) {
 	}
 
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
-	if m.listHeight() != 17 || m.top != 13 {
+	if m.listHeight() != 16 || m.top != 14 {
 		t.Fatalf("窗口变高后应当贴住最后一页: height=%d top=%d", m.listHeight(), m.top)
 	}
 }
@@ -202,13 +202,13 @@ func TestFilterKeepsTheCursorNodeAndRevealsIt(t *testing.T) {
 	if got := m.nodes[m.visible[m.cursor]].Name; got != "N-29" {
 		t.Fatalf("光标指到了 %q", got)
 	}
-	if m.top != 5 {
+	if m.top != 6 {
 		t.Fatalf("窗口应当跟着光标走: top=%d", m.top)
 	}
 
 	m.query = ""
 	m.applyFilter()
-	if m.cursor != 29 || m.top != 25 {
+	if m.cursor != 29 || m.top != 26 {
 		t.Fatalf("清空搜索后应当回到列表末尾: cursor=%d top=%d", m.cursor, m.top)
 	}
 }
