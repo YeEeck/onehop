@@ -188,6 +188,13 @@ type model struct {
 	visible []int
 	cursor  int
 
+	// top is the first row the list draws. It is state, not a number derived
+	// from the cursor: the cursor walks inside the window, and the window follows
+	// only when the cursor would leave it. Deriving the window from the cursor
+	// instead pins the cursor to the bottom edge, so ↓ looks like the arrow
+	// travels while ↑ scrolls the list straight away.
+	top int
+
 	query     string
 	searching bool
 
@@ -328,6 +335,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		// A shorter terminal can cut the cursor out of the window; the window
+		// gives way, never the cursor.
+		m.scrollIntoView()
 		return m, nil
 
 	case pollMsg:
@@ -445,18 +455,16 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.move(1)
 		return m, nil
 	case "pgup":
-		m.move(-m.listHeight())
+		m.movePage(-1)
 		return m, nil
 	case "pgdown":
-		m.move(m.listHeight())
+		m.movePage(1)
 		return m, nil
 	case "home", "g":
-		m.cursor = 0
+		m.cursorClamp(0)
 		return m, nil
 	case "end", "G":
-		if len(m.visible) > 0 {
-			m.cursor = len(m.visible) - 1
-		}
+		m.cursorClamp(len(m.visible) - 1)
 		return m, nil
 	case "enter":
 		return m.activate()
@@ -510,10 +518,10 @@ func (m *model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.move(1)
 		return m, nil
 	case "pgup":
-		m.move(-m.listHeight())
+		m.movePage(-1)
 		return m, nil
 	case "pgdown":
-		m.move(m.listHeight())
+		m.movePage(1)
 		return m, nil
 	default:
 		if len(msg.Runes) > 0 {
@@ -951,9 +959,40 @@ func (m *model) move(delta int) {
 	m.cursorClamp(m.cursor + delta)
 }
 
+// movePage moves the cursor and the window together by one screenful, so the
+// cursor keeps the row it was on. Moving only the cursor would drag the window
+// one row at a time under it; moving only the window would pull the rows out
+// from under the cursor. At either end the window stops and the cursor stops
+// with it.
+func (m *model) movePage(delta int) {
+	height := m.listHeight()
+	total := len(m.visible)
+	if total == 0 {
+		return
+	}
+	cursor := m.cursor + delta*height
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor >= total {
+		cursor = total - 1
+	}
+	top := m.top + delta*height
+	if last := total - height; top > last {
+		top = last
+	}
+	if top < 0 {
+		top = 0
+	}
+	m.cursor = cursor
+	m.top = top
+	m.scrollIntoView()
+}
+
 func (m *model) cursorClamp(value int) {
 	if len(m.visible) == 0 {
 		m.cursor = 0
+		m.top = 0
 		return
 	}
 	if value < 0 {
@@ -963,6 +1002,59 @@ func (m *model) cursorClamp(value int) {
 		value = len(m.visible) - 1
 	}
 	m.cursor = value
+	m.scrollIntoView()
+}
+
+// scrollIntoView moves the window the least it can and still show the cursor.
+//
+// Every path that can put the cursor somewhere else ends here — arrow keys, page
+// keys, Home/End, a rebuilt list, a resized terminal — so "the window follows
+// only when the cursor leaves it" holds everywhere by construction.
+func (m *model) scrollIntoView() {
+	m.top = windowTop(m.top, m.cursor, m.listHeight(), len(m.visible))
+}
+
+// windowTop returns the first row of the window that shows cursor, moving the
+// window only when the cursor is outside it.
+//
+// It is pure so the rule can be checked without a model or a terminal: inside
+// the window the answer is top unchanged, one row past either edge moves the
+// window by exactly one row, and the result always sits inside the list. That
+// symmetry is what keeps ↓ and ↑ behaving alike instead of pinning the cursor to
+// one edge.
+func windowTop(top, cursor, height, total int) int {
+	if total <= 0 {
+		return 0
+	}
+	if height < 1 {
+		height = 1
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor >= total {
+		cursor = total - 1
+	}
+	// The window cannot start before the first row or run past the last page.
+	// This is also the answer for a list shorter than the window, and what a
+	// filter that shrinks the list or a terminal that grows leaves behind.
+	lastTop := total - height
+	if lastTop < 0 {
+		lastTop = 0
+	}
+	if top > lastTop {
+		top = lastTop
+	}
+	if top < 0 {
+		top = 0
+	}
+	if cursor < top {
+		return cursor
+	}
+	if cursor >= top+height {
+		return cursor - height + 1
+	}
+	return top
 }
 
 // applyFilter recomputes the visible index list from the query, arranges it in
@@ -1005,6 +1097,7 @@ func (m *model) focus(name string) {
 		for position, index := range m.visible {
 			if m.nodes[index].Name == name {
 				m.cursor = position
+				m.scrollIntoView()
 				return
 			}
 		}
@@ -1077,10 +1170,10 @@ func (m *model) renderList() string {
 	}
 
 	height := m.listHeight()
-	start := 0
-	if m.cursor >= height {
-		start = m.cursor - height + 1
-	}
+	// The window is state, not a function of the cursor. The same rule is asked
+	// here only so a top that has not caught up yet can never draw a window the
+	// cursor is not in.
+	start := windowTop(m.top, m.cursor, height, len(m.visible))
 	end := start + height
 	if end > len(m.visible) {
 		end = len(m.visible)
@@ -1102,8 +1195,6 @@ func (m *model) renderList() string {
 	}
 	if len(m.visible) > height {
 		builder.WriteString(dimStyle.Render(fmt.Sprintf("  … %d/%d", m.cursor+1, len(m.visible))))
-	} else if end < len(m.visible) {
-		builder.WriteString(dimStyle.Render(fmt.Sprintf("  … 还有 %d 个", len(m.visible)-end)))
 	}
 	return builder.String()
 }
