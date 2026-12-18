@@ -13,9 +13,15 @@
 #     reject; a replace is only legal when the module is the main one.
 set -eu
 
-version="\${1:?usage: fetch-core.sh <version> <arch> <output.gz>}"
-arch="\${2:?usage: fetch-core.sh <version> <arch> <output.gz>}"
-output="\${3:?usage: fetch-core.sh <version> <arch> <output.gz>}"
+version="${1:?usage: fetch-core.sh <version> <arch> <output.gz>}"
+arch="${2:?usage: fetch-core.sh <version> <arch> <output.gz>}"
+output="${3:?usage: fetch-core.sh <version> <arch> <output.gz>}"
+
+# The build runs inside a throwaway module and a throwaway directory, so resolve
+# the output against the caller's directory now; a relative path would land in
+# the temp dir and be deleted by the trap.
+mkdir -p "$(dirname "$output")"
+output="$(cd "$(dirname "$output")" && pwd)/$(basename "$output")"
 
 if [ -f "$output" ]; then
     echo "core already present: $output"
