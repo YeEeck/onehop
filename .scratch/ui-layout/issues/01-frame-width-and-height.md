@@ -28,3 +28,7 @@
 4. `spread()` 把带颜色的 `titleStyle.Render("onehop")` 拼进 `left` 再量宽，真终端里把 ESC 序列也算成格子（每个约 3 格），`监听 …` 被往左拉约 12 格；此前被缺陷 3 掩盖。
 
 **修法。** 宽度口径统一到 `charmbracelet/x/ansi`（`StringWidth` / `Truncate`，与渲染器同一实现），`padRight`/`padLeft` 改成先裁后补，任何定宽格子都不可能撑破行；行预算改成 `rowPlan`（显式列方案，`cells()` 恒等于终端宽度，窄终端按地址→类型的顺序降级）；`reservedRows = 8`，`View` 一行一个部件、无尾随换行，滚动指示搬到 `renderScrollSlot()`；标题第二三行也按宽度截断。回归测试在 `internal/tui/layout_test.go`，全部强制打开颜色（`lipgloss.SetColorProfile(termenv.TrueColor)`），覆盖 20–160 列 × 11–40 行、3/57 个节点、带国旗名字，以及 `245ms` 完整性的直接断言。
+
+**第二轮（2026-12-18 晚，截图复测）：** 新二进制在 WindTerm 的 tmux 里标题行回来了，但列表行和状态行右侧仍被裁，行首「gutter」里出现上一行尾巴（`ms`、`—`），行尾出现换行标记。截图逐格测量（单元格中心距 15.45px，tmux 窗格 144 列）确认：**国旗的两个 Regional Indicator 在 WindTerm 里各占 2 格（整面旗 4 格）**，而 `x/ansi`/uniseg 把整面旗按一个字素簇算 2 格——于是每个带国旗的行比布局宽 2 格：索引在格 5–6、名字在格 8 起、旗占格 8–11，`—` 落在格 138 而不是布局的 136，经节点读数整体右移 2 格，最后一列被裁掉 2 格（`ms` 折到下一行行首）；状态行同样 +2，末尾的 ` —` 被裁；标题行、列标题、帮助行没有国旗，所以正好贴边。tmux 之外的终端格宽无法经由 tmux 探测（CPR 只会得到 tmux 自己的口径），所以不能靠「猜终端」。
+
+**修法（display.go）：** 屏幕只画各终端格宽一致的字形——`displayText()` 把 Regional Indicator 对换成两位 ASCII 字母（`🇭🇰` → `HK`，仍是两格、仍是用户认得的国家字母），其余 emoji/变体选择符/ZWJ/标签字符丢掉；名字列、标题区核心行、状态消息都过这一道。`nodeMatches` 同时按显示的字母匹配（搜 `HK` 命中 `🇭🇰 …`）。测试：`displayText` 表驱动；帧不变量逐行断言不再出现宽度不确定字形；国旗节点的状态行仍以 `经节点 245ms` 结尾且正好 `width` 格；搜索 `hk` 命中。

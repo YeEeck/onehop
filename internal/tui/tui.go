@@ -1117,6 +1117,11 @@ func nodeMatches(node subscription.Node, needle string) bool {
 	if strings.Contains(strings.ToLower(node.Name), needle) {
 		return true
 	}
+	// The list draws the name through displayText (🇭🇰 becomes HK), so a search
+	// for what the user sees has to match too.
+	if strings.Contains(strings.ToLower(displayText(node.Name)), needle) {
+		return true
+	}
 	if strings.Contains(strings.ToLower(node.Type), needle) {
 		return true
 	}
@@ -1168,7 +1173,7 @@ func (m *model) renderHeader() string {
 	// frame's width.
 	second := dimStyle.Render(filepathBase(m.config))
 	if state.Running {
-		third := activeStyle.Render("● " + state.Node + "  " + state.ProxyAddr)
+		third := activeStyle.Render("● " + displayText(state.Node) + "  " + state.ProxyAddr)
 		return line + "\n" + truncatePlain(second, m.width) + "\n" + truncatePlain(third, m.width)
 	}
 	return line + "\n" + truncatePlain(second, m.width) + "\n" + dimStyle.Render("○ 未启动")
@@ -1229,11 +1234,14 @@ func (m *model) renderRow(node subscription.Node, sourceIndex, indexWidth int, i
 	}
 	index := dimStyle.Render(fmt.Sprintf("%*d", indexWidth, sourceIndex+1))
 
-	// Type and address get bounded columns; the name absorbs the remainder.
+	// Type and address get bounded columns; the name absorbs the remainder. The
+	// name is drawn through displayText: only glyphs every terminal counts the
+	// same way reach the fixed columns.
 	address := node.Address()
+	name := displayText(node.Name)
 	plan := planRow(m.width, indexWidth, ansi.StringWidth(node.Type), ansi.StringWidth(address), m.showsHandshakeColumn())
 
-	row := gutter + mark + index + " " + padRight(truncateText(node.Name, plan.nameWidth), plan.nameWidth)
+	row := gutter + mark + index + " " + padRight(truncateText(name, plan.nameWidth), plan.nameWidth)
 	if plan.typeWidth > 0 {
 		row += " " + dimStyle.Render(padRight(truncateText(node.Type, plan.typeWidth), plan.typeWidth))
 	}
@@ -1503,12 +1511,15 @@ func (m *model) renderStatus() string {
 	return statusIndent + style.Render(text) + strings.Repeat(" ", gap) + renderReadings(readings, needed)
 }
 
-// message is the transient left-hand segment of the status line.
+// message is the transient left-hand segment of the status line. It goes
+// through displayText for the same reason the list does: a node named in it may
+// carry a flag or emoji, and the line's width must not depend on how the
+// terminal draws one.
 func (m *model) message() string {
 	if m.searching {
-		return "搜索: " + m.query + "█"
+		return displayText("搜索: "+m.query) + "█"
 	}
-	return m.status
+	return displayText(m.status)
 }
 
 // messageStyle is how the message is drawn: an error is red, the search box has
