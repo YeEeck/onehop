@@ -23,6 +23,11 @@ type RuntimeOptions struct {
 	Secret string
 	// Selected is the node to put first in the PROXY group.
 	Selected string
+	// DNSPort is the loopback port reserved for mihomo's internal DNS listener
+	// when the subscription's hosts/dns must be carried for node resolution.
+	DNSPort int
+	// Resolution is the subscription's top-level hosts/dns.
+	Resolution NameResolution
 }
 
 type runtimeConfig struct {
@@ -37,6 +42,8 @@ type runtimeConfig struct {
 	TCPConcurrent      bool             `yaml:"tcp-concurrent"`
 	FindProcessMode    string           `yaml:"find-process-mode"`
 	Profile            profileConfig    `yaml:"profile"`
+	Hosts              map[string]any   `yaml:"hosts,omitempty"`
+	DNS                map[string]any   `yaml:"dns,omitempty"`
 	Proxies            []map[string]any `yaml:"proxies"`
 	ProxyGroups        []proxyGroup     `yaml:"proxy-groups"`
 	Rules              []string         `yaml:"rules"`
@@ -55,9 +62,11 @@ type proxyGroup struct {
 // BuildConfig renders the minimal mihomo configuration: the chosen nodes, one
 // PROXY select group, and the single rule MATCH,PROXY.
 //
-// Every rule, group, rule-provider, DNS and listener from the subscription is
-// gone by construction — none of it was ever parsed. The subscription's own
-// port settings are ignored too; the caller decides the port.
+// Rules, groups, rule-providers and listeners from the subscription are gone
+// by construction. hosts/dns are carried only when a node server name is
+// covered by the hosts table; in that case the DNS listener is forced onto
+// loopback at opts.DNSPort and self-references are rewritten to match. The
+// subscription's own port settings are ignored; the caller decides the ports.
 func BuildConfig(nodes []Node, opts RuntimeOptions) ([]byte, error) {
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("没有节点可写入配置")
@@ -100,6 +109,11 @@ func BuildConfig(nodes []Node, opts RuntimeOptions) ([]byte, error) {
 		proxies = append(proxies, node.Raw)
 	}
 
+	hosts, dns, err := resolutionForRuntime(nodes, opts.Resolution, opts.DNSPort)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := runtimeConfig{
 		MixedPort:          opts.Port,
 		AllowLAN:           opts.AllowLAN,
@@ -112,6 +126,8 @@ func BuildConfig(nodes []Node, opts RuntimeOptions) ([]byte, error) {
 		TCPConcurrent:      true,
 		FindProcessMode:    "off",
 		Profile:            profileConfig{StoreSelected: true},
+		Hosts:              hosts,
+		DNS:                dns,
 		Proxies:            proxies,
 		ProxyGroups: []proxyGroup{{
 			Name:    ProxyGroupName,

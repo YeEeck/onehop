@@ -11,7 +11,9 @@ onehop run  -c ./airport.yaml -p 7890
 
 设计上只做一件事：**把订阅里的节点平铺出来，让你选一个，然后只跑这一个节点。**
 
-订阅里的 `rules`、`proxy-groups`、`rule-providers`、`dns`、`listeners` 一律忽略。生成的运行配置里只有全部节点、一个 `PROXY` 选择组（你选的那个排第一），和唯一一条 `MATCH,PROXY`。节点全部写进配置是为了切换时不必重启内核，但真正在用的永远只有 `PROXY` 里选中的那一个。
+订阅里的 `rules`、`proxy-groups`、`rule-providers`、`listeners` 一律忽略。生成的运行配置里只有全部节点、一个 `PROXY` 选择组（你选的那个排第一），和唯一一条 `MATCH,PROXY`。节点全部写进配置是为了切换时不必重启内核，但真正在用的永远只有 `PROXY` 里选中的那一个。
+
+例外是节点域名解析：顶层 `hosts` 里有覆盖某个节点 `server` 的规则时，onehop 会把 `hosts` 和 `dns` 一起带进运行配置，让 mihomo 按订阅原本的 `hosts` 链与 DNS 设置解析节点入口；否则两者仍然忽略。带 `dns` 时，`dns.listen` 会被强制改到 `127.0.0.1:<随机空闲端口>`，并同步改写指向原监听端口的自引用（例如 `proxy-server-nameserver`），DNS 监听不会暴露到回环之外。
 
 ---
 
@@ -167,10 +169,10 @@ onehop run -c ./airport.yaml -p 7890
 
 | 列 | 测什么 | 需要内核 |
 | --- | --- | --- |
-| 握手 | 本机到节点 `server:port` 的 TCP 握手耗时，含域名解析 | 不需要 |
+| 握手 | 本机到节点 `server:port` 的 TCP 握手耗时，含域名解析；如果订阅 `hosts` 覆盖该 `server`，则先按 `hosts` 链换成最终目标再拨 | 不需要 |
 | 经节点 | 内核穿过该节点向测试目标发出一个 HTTP 请求的耗时 | 需要 |
 
-握手延迟与内核无关：没启动也能测，停掉内核之后数字照样留着。经节点延迟只能问内核，所以内核没在跑时这一列是 `—`、状态栏写"需要先启动内核"，按测试键不会替你启动内核。测试目标默认 `https://www.google.com/generate_204`，经节点超时默认 `5s`，见 `--test-url` / `--test-timeout`；握手一侧固定 3 秒，不受它们影响。
+握手延迟与内核无关：没启动也能测，停掉内核之后数字照样留着；不过它仍会先按订阅顶层 `hosts` 的映射链走到最终目标再拨号。如果链尾是域名，仍由本机系统 DNS 解析（不会启动内核 DNS）。经节点延迟只能问内核，所以内核没在跑时这一列是 `—`、状态栏写"需要先启动内核"，按测试键不会替你启动内核。测试目标默认 `https://www.google.com/generate_204`，经节点超时默认 `5s`，见 `--test-url` / `--test-timeout`；握手一侧固定 3 秒，不受它们影响。
 
 `--test-timeout` 有一个内核侧的天花板：延迟端点把超时按 **16 位有符号整数**解析（上限 32767），所以 `60s` 与 `32.767s` 对内核是同一件事，再长它也不会等。onehop 按这个上限截断之后再发给内核，因此写超过约 32 秒的预算不会报错，只是不会更长。
 
@@ -306,10 +308,11 @@ onehop run -c ./airport.yaml
 ## 实现要点
 
 - **只搬字段，不重拼协议。** 节点原始映射原样透传，onehop 不认识任何协议细节，所以 mihomo 支持什么它就能用什么。
+- **hosts/dns 按需沿用。** 只有节点 `server` 命中订阅 `hosts` 时才把 `hosts` 和 `dns` 带进运行配置，解析语义全部留给 mihomo；被沿用的 DNS 监听固定改绑 `127.0.0.1` 随机端口，自引用同步重写，避免暴露或冲突。
 - **重名去冲突。** 同名的第二个节点变成 `名字 #2`，第三个 `#3`。
 - **provider override。** 支持 `additional-prefix` / `additional-suffix`（逐字拼接，不 trim），其余字段透传到节点上；provider 专属字段（如 `proxy-name`）不会污染节点。
 - **后端抽象。** `internal/backend` 定义 `Backend` 与 `Instance` 两个接口，TUI 和 CLI 都不认识 mihomo。v1 只有 `internal/backend/mihomo` 一个实现；要接 sing-box，新增一个实现即可，不改上层。
-- **延迟测量的两条路。** 握手延迟由 `internal/probe` 独立完成：与具体内核无关、不需要内核，换后端也不用改。经节点延迟走运行中内核的控制接口（`GET /proxies/<name>/delay`），是可选的 `backend.Relay` 能力，不实现它的后端只会让这一列显示"不支持"，而不是把 onehop 自己的限制写成节点的失败。
+- **延迟测量的两条路。** 握手延迟由 `internal/probe` 独立完成：与具体内核无关、不需要内核，换后端也不用改；拨号前会先应用订阅顶层 `hosts` 的映射链，使握手列与内核看到的节点入口一致。经节点延迟走运行中内核的控制接口（`GET /proxies/<name>/delay`），是可选的 `backend.Relay` 能力，不实现它的后端只会让这一列显示"不支持"，而不是把 onehop 自己的限制写成节点的失败。
 - **实时流量是可选能力。** 与 `backend.Relay` 同形，挂在运行中的 `backend.Instance` 上（`backend.Traffic`）；不实现它的后端只会显示“不支持”，不报错。mihomo 用控制接口的 `/traffic` 普通 HTTP 分块流读取（Bearer 鉴权、仅回环、专用无整体超时的客户端），连续 3 秒没有新样本就结束当前流；会话层负责状态转换与自动重连，TUI 只负责观察和渲染，不引入 WebSocket 依赖。
 - **进程管理。** 启动后轮询 `GET /version`（`Authorization: Bearer <secret>`）判断就绪；失败时把内核日志尾部拼进错误信息。
 

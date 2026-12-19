@@ -133,19 +133,22 @@ func (s *Session) Measure(ctx context.Context, node string) (Measurement, error)
 
 	return Measurement{
 		Node:      target.Name,
-		Handshake: measureHandshake(ctx, target),
+		Handshake: s.measureHandshake(ctx, target),
 		Relay:     s.measureRelay(ctx, target),
 	}, nil
 }
 
 // measureHandshake times one TCP handshake to target from this machine.
-func measureHandshake(ctx context.Context, target subscription.Node) HandshakeResult {
+func (s *Session) measureHandshake(ctx context.Context, target subscription.Node) HandshakeResult {
 	// A UDP 传输节点 has no TCP handshake, so there is nothing to time and
 	// nothing to fail.
 	if probe.IsUDPTransport(target.Type) {
 		return HandshakeResult{Verdict: VerdictNotApplicable}
 	}
-	latency, err := probe.Handshake(ctx, target.Server, target.Port, probe.HandshakeTimeout)
+	// The probe runs without a core, but it should dial the same target the
+	// core's hosts middleware would: follow the subscription hosts chain first.
+	server := s.spec.Resolution.ResolveServer(target.Server)
+	latency, err := probe.Handshake(ctx, server, target.Port, probe.HandshakeTimeout)
 	if err != nil {
 		return HandshakeResult{Verdict: VerdictFailed, Err: err}
 	}

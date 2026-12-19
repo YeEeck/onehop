@@ -85,6 +85,8 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 		ControllerPort: spec.ControllerPort,
 		Secret:         spec.Secret,
 		Selected:       selected,
+		DNSPort:        spec.DNSPort,
+		Resolution:     spec.Resolution,
 	})
 	if err != nil {
 		return nil, err

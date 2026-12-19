@@ -57,9 +57,10 @@ func LoadFile(path string, opts ParseOptions) (Result, error) {
 
 // ParseBytes parses a mihomo/Clash document.
 //
-// Everything except proxies and proxy-providers is deliberately ignored:
-// rules, proxy-groups, rule-providers, dns and listeners are read as unknown
-// fields by the decoder and dropped on the floor.
+// Only proxies and proxy-providers are flattened into nodes. Top-level hosts
+// and dns are retained as raw maps for resolutionForRuntime; every other
+// unknown section (rules, proxy-groups, rule-providers, listeners) is dropped
+// on the floor by the decoder.
 func ParseBytes(data []byte, opts ParseOptions) (Result, error) {
 	opts = opts.withDefaults()
 
@@ -73,7 +74,11 @@ func ParseBytes(data []byte, opts ParseOptions) (Result, error) {
 	if len(nodes) == 0 {
 		return Result{Warnings: warnings}, errors.New("订阅里没有找到任何可用节点")
 	}
-	return Result{Nodes: nodes, Warnings: warnings}, nil
+	return Result{
+		Nodes:      nodes,
+		Warnings:   warnings,
+		Resolution: resolutionFromDocument(doc),
+	}, nil
 }
 
 // document is the narrow slice of a subscription onehop cares about. Unknown
@@ -81,6 +86,8 @@ func ParseBytes(data []byte, opts ParseOptions) (Result, error) {
 type document struct {
 	Proxies        []map[string]any         `yaml:"proxies"`
 	ProxyProviders map[string]proxyProvider `yaml:"proxy-providers"`
+	Hosts          any                      `yaml:"hosts"`
+	DNS            any                      `yaml:"dns"`
 }
 
 type proxyProvider struct {

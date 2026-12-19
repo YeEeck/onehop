@@ -26,10 +26,16 @@ type Spec struct {
 	AllowLAN bool
 	// Nodes is the full flattened node list.
 	Nodes []subscription.Node
+	// Resolution carries the subscription top-level hosts/dns that may affect
+	// resolving node server names.
+	Resolution subscription.NameResolution
 	// Selected is the node the PROXY group starts on.
 	Selected string
 	// ControllerPort is the loopback port of the engine's control API.
 	ControllerPort int
+	// DNSPort is a loopback port reserved for a backend-internal DNS listener.
+	// It is only used when Resolution requires it.
+	DNSPort int
 	// Secret authenticates that control API.
 	Secret string
 }

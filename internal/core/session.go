@@ -151,11 +151,18 @@ func (s *Session) Start(ctx context.Context, node string) error {
 	// and secret are minted fresh every time rather than reused across
 	// restarts (a stale port may have been taken in the meantime).
 	if spec.ControllerPort == 0 {
-		port, err := FreePort()
+		port, err := FreePortExcept(spec.Port)
 		if err != nil {
 			return fmt.Errorf("无法分配 controller 端口: %w", err)
 		}
 		spec.ControllerPort = port
+	}
+	if spec.DNSPort == 0 {
+		port, err := FreePortExcept(spec.Port, spec.ControllerPort)
+		if err != nil {
+			return fmt.Errorf("无法分配 DNS 端口: %w", err)
+		}
+		spec.DNSPort = port
 	}
 	if spec.Secret == "" {
 		secret, err := RandomSecret()

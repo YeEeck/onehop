@@ -423,3 +423,45 @@ func TestMeasureUnknownNodeIsAnError(t *testing.T) {
 		t.Fatal("空节点名应当报错")
 	}
 }
+
+func newMeasureSessionWithResolution(t *testing.T, nodes []subscription.Node, resolution subscription.NameResolution) *Session {
+	t.Helper()
+	dir := t.TempDir()
+	session, err := NewSession(Options{
+		Backend: &fakeBackend{},
+		Spec: backend.Spec{
+			DataDir:    dir,
+			Listen:     "127.0.0.1",
+			Port:       7890,
+			Nodes:      nodes,
+			Resolution: resolution,
+			Selected:   nodes[0].Name,
+		},
+		RuntimeConfigPath: filepath.Join(dir, "runtime.yaml"),
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	return session
+}
+
+func TestMeasureHandshakeUsesHostsChain(t *testing.T) {
+	_, host, port := listenLocal(t)
+	session := newMeasureSessionWithResolution(t, []subscription.Node{
+		{Name: "CHAINED", Type: "ss", Server: "old-entry.invalid", Port: port},
+	}, subscription.NameResolution{Hosts: map[string]any{
+		"old-entry.invalid": "middle.invalid",
+		"middle.invalid":    host,
+	}})
+
+	result, err := session.Measure(context.Background(), "CHAINED")
+	if err != nil {
+		t.Fatalf("Measure: %v", err)
+	}
+	if result.Handshake.Verdict != VerdictMeasured {
+		t.Fatalf("握手应当按 hosts 链拨到本地监听器，实际 %v（%v）", result.Handshake.Verdict, result.Handshake.Err)
+	}
+	if result.Handshake.Latency < 0 || result.Handshake.Latency > probe.HandshakeTimeout {
+		t.Fatalf("握手耗时异常: %v", result.Handshake.Latency)
+	}
+}

@@ -31,7 +31,7 @@ _Avoid_: API、controller（在代码里是包名，不是领域词）
 ### 度量
 
 **握手延迟**：
-从本机向节点 `server:port` 建立 TCP 连接、完成三次握手的耗时，包含域名解析。
+从本机向节点 `server:port` 建立 TCP 连接、完成三次握手的耗时，包含域名解析；订阅顶层 `hosts` 覆盖该 `server` 时，按 `hosts` 链换成最终目标再拨。
 _Avoid_: ping、节点延迟、TCP 延迟、RTT
 
 **经节点延迟**：

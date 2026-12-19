@@ -26,14 +26,33 @@ func CheckPort(listen string, port int) error {
 
 // FreePort asks the OS for an unused loopback port.
 func FreePort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+	return FreePortExcept()
+}
+
+// FreePortExcept asks the OS for an unused loopback port different from every
+// port in exclude. The returned port is free at the moment of the call, so a
+// caller still has to bind it before another process does.
+func FreePortExcept(exclude ...int) (int, error) {
+	for attempt := 0; attempt < 32; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+		_ = listener.Close()
+		if !ok {
+			return 0, errors.New("无法确定空闲端口")
+		}
+		used := false
+		for _, port := range exclude {
+			if port != 0 && port == tcpAddr.Port {
+				used = true
+				break
+			}
+		}
+		if !used {
+			return tcpAddr.Port, nil
+		}
 	}
-	defer listener.Close()
-	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
-	if !ok {
-		return 0, errors.New("无法确定空闲端口")
-	}
-	return tcpAddr.Port, nil
+	return 0, errors.New("无法分配不冲突的空闲端口")
 }

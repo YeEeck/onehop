@@ -50,6 +50,10 @@ func Summarize(nodes []Node) []Summary {
 type Result struct {
 	Nodes    []Node
 	Warnings []string
+	// Resolution is the top-level hosts/dns that may affect node server
+	// resolution. It is carried alongside the nodes so a backend can include it
+	// only when a server name actually depends on it.
+	Resolution NameResolution
 }
 
 // SkipReason explains why a proxy entry was dropped, for warnings.

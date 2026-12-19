@@ -131,6 +131,12 @@ func TestStartMintsControllerCredentialsWhenAbsent(t *testing.T) {
 	if spec.ControllerPort < 1 || spec.ControllerPort > 65535 {
 		t.Fatalf("controller 端口无效: %d", spec.ControllerPort)
 	}
+	if spec.DNSPort < 1 || spec.DNSPort > 65535 {
+		t.Fatalf("DNS 端口无效: %d", spec.DNSPort)
+	}
+	if spec.DNSPort == spec.ControllerPort || spec.DNSPort == spec.Port {
+		t.Fatalf("DNS 端口与代理/controller 端口冲突: dns=%d controller=%d proxy=%d", spec.DNSPort, spec.ControllerPort, spec.Port)
+	}
 	if len(spec.Secret) < 32 {
 		t.Fatalf("controller secret 太短: %d", len(spec.Secret))
 	}

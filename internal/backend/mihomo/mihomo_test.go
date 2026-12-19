@@ -93,6 +93,73 @@ func TestGeneratedConfigPassesMihomoCheck(t *testing.T) {
 	}
 }
 
+// TestGeneratedResolutionConfigPassesMihomoCheck proves the host/dns block
+// carried for node entries under a hosts chain is accepted by the real core
+// after the DNS listener has been remapped to loopback.
+func TestGeneratedResolutionConfigPassesMihomoCheck(t *testing.T) {
+	binary := testBinary(t)
+	nodes := []subscription.Node{{
+		Name:   "HK-01",
+		Type:   "ss",
+		Server: "old-entry.example.com",
+		Port:   443,
+		Raw: map[string]any{
+			"name":     "HK-01",
+			"type":     "ss",
+			"server":   "old-entry.example.com",
+			"port":     443,
+			"cipher":   "aes-128-gcm",
+			"password": "secret",
+			"plugin":   "obfs",
+			"plugin-opts": map[string]any{
+				"mode": "http",
+				"host": "fake.example.net",
+			},
+		},
+	}}
+	resolution := subscription.NameResolution{
+		Hosts: map[string]any{"old-entry.example.com": "new-entry.example.net"},
+		DNS: map[string]any{
+			"enable":                  true,
+			"listen":                  "0.0.0.0:7874",
+			"use-hosts":               true,
+			"enhanced-mode":           "fake-ip",
+			"fake-ip-filter":          []any{"+.new-entry.example.net"},
+			"nameserver":              []any{"https://223.5.5.5/dns-query"},
+			"default-nameserver":      []any{"180.184.1.1"},
+			"proxy-server-nameserver": []any{"udp://127.0.0.1:7874"},
+		},
+	}
+
+	dir := t.TempDir()
+	cfg, err := subscription.BuildConfig(nodes, subscription.RuntimeOptions{
+		Port:           7890,
+		Listen:         "127.0.0.1",
+		ControllerPort: 19091,
+		Secret:         "test-secret",
+		Selected:       "HK-01",
+		DNSPort:        17874,
+		Resolution:     resolution,
+	})
+	if err != nil {
+		t.Fatalf("BuildConfig: %v", err)
+	}
+	configPath := filepath.Join(dir, RuntimeFileName)
+	if err := os.WriteFile(configPath, cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, binary, "-t", "-d", dir, "-f", configPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("mihomo -t 拒绝了携带 hosts/dns 的配置: %v 输出:\n%s", err, output)
+	}
+	if strings.Contains(strings.ToLower(string(output)), "level=error") {
+		t.Fatalf("mihomo -t 报告了错误:\n%s", output)
+	}
+}
+
 // TestBackendStartSelectStop exercises the real lifecycle: spawn, ready-poll,
 // hot switch through the control API, then shutdown.
 func TestBackendStartSelectStop(t *testing.T) {

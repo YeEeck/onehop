@@ -57,7 +57,7 @@ func (s *Session) MeasureMany(ctx context.Context, names []string) <-chan Measur
 
 		handshakes := make([]HandshakeResult, len(targets))
 		forEachConcurrently(ctx, HandshakeWorkers, len(targets), func(ctx context.Context, index int) {
-			handshake := measureHandshake(ctx, targets[index])
+			handshake := s.measureHandshake(ctx, targets[index])
 			handshakes[index] = handshake
 			if handshake.Verdict != VerdictFailed {
 				return

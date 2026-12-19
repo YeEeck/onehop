@@ -223,12 +223,13 @@ func cmdRun(args []string) error {
 	session, err := core.NewSession(core.Options{
 		Backend: engine,
 		Spec: backend.Spec{
-			DataDir:  dir,
-			Listen:   *listen,
-			Port:     *port,
-			AllowLAN: *allowLAN,
-			Nodes:    result.Nodes,
-			Selected: result.Nodes[0].Name,
+			DataDir:    dir,
+			Listen:     *listen,
+			Port:       *port,
+			AllowLAN:   *allowLAN,
+			Nodes:      result.Nodes,
+			Resolution: result.Resolution,
+			Selected:   result.Nodes[0].Name,
 		},
 		RuntimeConfigPath: filepath.Join(dir, mihomo.RuntimeFileName),
 		RelayTarget:       *relayTarget,
@@ -344,7 +345,7 @@ func cmdCheck(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("OK: 解析到 %d 个节点；订阅中的 rules / proxy-groups / rule-providers / dns / listeners 已全部忽略\n", len(result.Nodes))
+	fmt.Printf("OK: 解析到 %d 个节点；rules / proxy-groups / rule-providers / listeners 已忽略（hosts/dns 仅在节点 server 依赖时沿用）\n", len(result.Nodes))
 	return nil
 }
 
